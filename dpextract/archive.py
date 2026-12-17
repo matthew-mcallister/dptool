@@ -29,7 +29,7 @@ import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Iterator, Sequence
+from typing import BinaryIO, Callable, Iterator, Sequence
 
 __all__ = [
     "ALIGNMENT",
@@ -66,6 +66,9 @@ _NAME_ENCODING = "cp932"
 
 #: Archive part naming scheme: ``DPSerial.001``, ``DPSerial.002``, ...
 _PART_RE = re.compile(r"^DPSerial\.\d{3}$")
+
+#: Chunk size used when streaming file data out of an archive.
+_COPY_CHUNK_SIZE = 1 << 20
 
 
 class ArchiveFormatError(ValueError):
@@ -134,6 +137,10 @@ class DPSerialArchive:
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = Path(path)
+        if self.path.is_dir():
+            raise ArchiveFormatError(
+                f"{self.path} is a directory; pass one archive file such as DPSerial.001"
+            )
         self.entries: list[ArchiveEntry] = []
         self._by_name: dict[str, ArchiveEntry] = {}
         self._parse()
@@ -238,6 +245,88 @@ class DPSerialArchive:
             if entry is not None:
                 return entry
         raise KeyError(target)
+
+    def select(self, members: Sequence[str | ArchiveEntry]) -> list[ArchiveEntry]:
+        """Resolve member names or patterns to entries, in archive order.
+
+        Each member is matched as an exact name first (see :meth:`resolve`),
+        then as an ``fnmatch`` pattern.  Raises :class:`KeyError` naming every
+        member that matched nothing.
+        """
+        chosen: dict[int, ArchiveEntry] = {}
+        missing: list[str] = []
+        for member in members:
+            if isinstance(member, ArchiveEntry):
+                chosen[member.index] = member
+                continue
+            try:
+                chosen_entry = self.resolve(member)
+            except KeyError:
+                matches = self.find(member)
+                if not matches:
+                    missing.append(member)
+                for match in matches:
+                    chosen[match.index] = match
+            else:
+                chosen[chosen_entry.index] = chosen_entry
+        if missing:
+            raise KeyError(", ".join(missing))
+        return [chosen[index] for index in sorted(chosen)]
+
+    # -- extraction ------------------------------------------------------
+
+    def extract(
+        self,
+        out_dir: str | os.PathLike[str],
+        members: Sequence[str | ArchiveEntry] | None = None,
+        *,
+        on_file: Callable[[ArchiveEntry, Path], None] | None = None,
+    ) -> list[Path]:
+        """Write files into ``out_dir``, mirroring the archive's directory tree.
+
+        ``members`` selects what to extract (names or patterns, see
+        :meth:`select`); all entries are extracted when it is ``None``.
+        ``on_file`` is called with each entry and its path once written.
+        Returns the written paths.
+        """
+        entries = list(self.entries) if members is None else self.select(members)
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        written: list[Path] = []
+        with open(self.path, "rb") as handle:
+            for entry in entries:
+                target = _safe_target(out_dir, entry.name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _copy_from(handle, entry, target)
+                if on_file is not None:
+                    on_file(entry, target)
+                written.append(target)
+        return written
+
+
+def _safe_target(out_dir: Path, name: str) -> Path:
+    """Map an archive name to a path inside ``out_dir``, rejecting escapes."""
+    parts = name.split("/")
+    if not name or any(part in {"", ".", ".."} for part in parts):
+        raise ArchiveFormatError(f"refusing to extract unsafe name {name!r}")
+    target = out_dir.joinpath(*parts)
+    if not target.resolve().is_relative_to(out_dir.resolve()):
+        raise ArchiveFormatError(f"refusing to extract {name!r} outside {out_dir}")
+    return target
+
+
+def _copy_from(handle: BinaryIO, entry: ArchiveEntry, target: Path) -> None:
+    handle.seek(entry.offset)
+    remaining = entry.size
+    with open(target, "wb") as out:
+        while remaining:
+            chunk = handle.read(min(_COPY_CHUNK_SIZE, remaining))
+            if not chunk:
+                raise ArchiveFormatError(
+                    f"{entry.archive}: truncated data for {entry.name!r}"
+                )
+            out.write(chunk)
+            remaining -= len(chunk)
 
 
 def open_archive(path: str | os.PathLike[str]) -> DPSerialArchive:

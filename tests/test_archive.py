@@ -118,6 +118,79 @@ def test_normalize_name() -> None:
     assert normalize_name("UPDATA//BG/./BG.PRM") == "UPDATA/BG/BG.PRM"
 
 
+# -- extraction -----------------------------------------------------------
+
+
+def test_select_resolves_names_patterns_and_duplicates(
+    archive: DPSerialArchive,
+) -> None:
+    assert [e.name for e in archive.select(["updata/bg/bg.prm"])] == [
+        "UPDATA/BG/BG.PRM"
+    ]
+    assert [e.name for e in archive.select([PREFIX + "UPDATA/BG/BG.PRM"])] == [
+        "UPDATA/BG/BG.PRM"
+    ]
+    assert [e.name for e in archive.select(["*.XPC", "*.xmd"])] == [
+        "UPDATA/BG/00/00/ROOM.XMD",
+        "UPDATA_EU/_SP/MENU/TITLE.XPC",
+    ]
+    # archive order, no duplicates
+    assert [e.name for e in archive.select(["*.xmd", "*", "*.xmd"])] == [
+        "UPDATA/BG/BG.PRM",
+        "UPDATA/BG/00/00/ROOM.XMD",
+        "UPDATA_EU/_SP/MENU/TITLE.XPC",
+    ]
+
+
+def test_select_reports_every_missing_member(archive: DPSerialArchive) -> None:
+    with pytest.raises(KeyError) as exc_info:
+        archive.select(["UPDATA/BG/BG.PRM", "NOPE.XMD", "ZZZ*"])
+    assert "NOPE.XMD, ZZZ*" in str(exc_info.value)
+
+
+def test_extract_writes_the_whole_tree(archive: DPSerialArchive, tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    written = archive.extract(out_dir)
+
+    assert written == [out_dir / entry.name for entry in archive]
+    for path, (_, expected) in zip(written, SAMPLE):
+        assert path.is_file()
+        assert path.read_bytes() == expected
+    assert (out_dir / "UPDATA/BG/00/00/ROOM.XMD").is_file()
+
+
+def test_extract_selected_only(archive: DPSerialArchive, tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    seen: list[tuple[int, Path]] = []
+    written = archive.extract(
+        out_dir,
+        ["*.xpc"],
+        on_file=lambda entry, path: seen.append((entry.index, path)),
+    )
+
+    assert written == [out_dir / "UPDATA_EU/_SP/MENU/TITLE.XPC"]
+    assert seen == [(2, written[0])]
+    assert not (out_dir / "UPDATA").exists()
+
+
+def test_extract_empty_member_list_extracts_everything(
+    archive: DPSerialArchive, tmp_path: Path
+) -> None:
+    # `members=None` means everything; an empty selection must stay empty.
+    assert archive.extract(tmp_path / "a", []) == []
+    assert len(archive.extract(tmp_path / "b")) == len(SAMPLE)
+
+
+def test_extract_rejects_path_traversal(tmp_path: Path) -> None:
+    path = tmp_path / "DPSerial.001"
+    path.write_bytes(build_archive([(PREFIX + "UPDATA/../../escape.txt", b"nope")]))
+    out_dir = tmp_path / "out"
+    with pytest.raises(ArchiveFormatError):
+        DPSerialArchive(path).extract(out_dir)
+    assert not (tmp_path / "escape.txt").exists()
+    assert not (tmp_path / "out/escape.txt").exists()
+
+
 def test_find_archive_parts_expands_directory(tmp_path: Path) -> None:
     payload = build_archive(SAMPLE[:1])
     for number in (3, 1, 2):
@@ -215,3 +288,82 @@ def test_cli_reports_bad_archive(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "error" in captured.err
+
+
+# -- CLI: extract ---------------------------------------------------------
+
+
+def test_cli_extract_everything(
+    archive_path: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_dir = tmp_path / "out"
+    assert main(["extract", str(archive_path), str(out_dir)]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:3] == [name[len(PREFIX) :] for name, _ in SAMPLE]
+    assert "Extracted 3 files" in lines[-1]
+
+    for name, expected in SAMPLE:
+        assert (out_dir / name[len(PREFIX) :]).read_bytes() == expected
+
+
+def test_cli_extract_selected_members(
+    archive_path: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_dir = tmp_path / "out"
+    argv = [
+        "extract",
+        str(archive_path),
+        "UPDATA/BG/BG.PRM",
+        "*.xpc",
+        str(out_dir),
+    ]
+    assert main(argv) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == [
+        "UPDATA/BG/BG.PRM",
+        "UPDATA_EU/_SP/MENU/TITLE.XPC",
+        "Extracted 2 files (45 B) to " + str(out_dir),
+    ]
+    assert (out_dir / "UPDATA/BG/BG.PRM").read_bytes() == SAMPLE[0][1]
+    assert not (out_dir / "UPDATA/BG/00").exists()
+
+
+def test_cli_extract_quiet_and_flag_placement(
+    archive_path: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_dir = tmp_path / "out"
+    # Flags may sit anywhere, including between the members and OUT_DIR.
+    assert main(["extract", str(archive_path), "*.xpc", "-q", str(out_dir)]) == 0
+    assert capsys.readouterr().out == ""
+    assert (out_dir / "UPDATA_EU/_SP/MENU/TITLE.XPC").read_bytes() == SAMPLE[2][1]
+
+    assert main(["extract", str(archive_path), str(out_dir), "--quiet"]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_extract_missing_member_extracts_nothing(
+    archive_path: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out_dir = tmp_path / "out"
+    assert main(["extract", str(archive_path), "NOPE.XMD", str(out_dir)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "not found" in captured.err and "NOPE.XMD" in captured.err
+    assert not out_dir.exists()
+
+
+def test_cli_extract_requires_out_dir(
+    archive_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        main(["extract", str(archive_path)])
+    assert "OUT_DIR" in capsys.readouterr().err
+
+
+def test_cli_extract_directory_is_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["extract", str(tmp_path), str(tmp_path / "out")]) == 1
+    assert "one archive file" in capsys.readouterr().err

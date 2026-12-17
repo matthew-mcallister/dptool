@@ -6,12 +6,14 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Sequence
 
 from . import __version__
 from .archive import (
     ArchiveEntry,
     ArchiveFormatError,
+    DPSerialArchive,
     open_archives,
 )
 
@@ -74,7 +76,54 @@ def _build_parser() -> argparse.ArgumentParser:
         "-c", "--count", action="store_true",
         help="print only the number of matching files",
     )
+
+    extracting = subparsers.add_parser(
+        "extract",
+        help="extract files from an archive",
+        description=(
+            "Extract files from a DPSerial archive, keeping the directory tree "
+            "stored in the archive's names.  With no FILE arguments everything "
+            "is extracted."
+        ),
+        epilog=(
+            "examples:\n"
+            "  dpextract extract game/updata/_flink/DPSerial.001 out\n"
+            "  dpextract extract game/updata/_flink/DPSerial.001 UPDATA/BG/BG.PRM out\n"
+            "  dpextract extract game/updata/_flink/DPSerial.001 '*.XPC' out\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    extracting.set_defaults(func=_cmd_extract)
+    extracting.add_argument(
+        "archive",
+        metavar="ARCHIVE",
+        help="archive file, e.g. game/updata/_flink/DPSerial.001",
+    )
+    extracting.add_argument(
+        "members",
+        nargs="*",
+        metavar="FILE",
+        help="file names or fnmatch patterns to extract (default: everything)",
+    )
+    extracting.add_argument(
+        "out_dir",
+        metavar="OUT_DIR",
+        help="directory to write files into (created if missing)",
+    )
+    extracting.add_argument(
+        "-q", "--quiet", action="store_true",
+        help="do not print the extracted files",
+    )
     return parser
+
+
+def _human_size(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    raise AssertionError("unreachable")
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
@@ -129,9 +178,69 @@ def _cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_extract(args: argparse.Namespace) -> int:
+    archive = DPSerialArchive(args.archive)
+    try:
+        entries = archive.select(args.members) if args.members else list(archive.entries)
+    except KeyError as exc:
+        print(
+            f"dpextract: error: not found in {args.archive}: {exc.args[0]}",
+            file=sys.stderr,
+        )
+        return 1
+
+    out_dir = Path(args.out_dir)
+    total = 0
+
+    def report(entry: ArchiveEntry, path: Path) -> None:
+        nonlocal total
+        total += entry.size
+        if not args.quiet:
+            print(path.relative_to(out_dir).as_posix())
+
+    archive.extract(out_dir, entries, on_file=report)
+
+    if not args.quiet:
+        noun = "file" if len(entries) == 1 else "files"
+        print(f"Extracted {len(entries)} {noun} ({_human_size(total)}) to {out_dir}")
+    return 0
+
+
+#: Options accepted by ``extract``; all are toggles, so they can be hoisted.
+_EXTRACT_OPTIONS = frozenset({"-q", "--quiet", "-h", "--help"})
+
+
+def _hoist_options(argv: Sequence[str]) -> list[str]:
+    """Move ``extract`` options in front of the positionals.
+
+    argparse cannot match options sandwiched between a ``nargs="*"``
+    positional and the positional that follows it, so
+    ``extract a.001 file -q out`` would fail.  Every ``extract`` option is a
+    bare flag, which makes hoisting them ahead of the positionals safe.
+    """
+    options: list[str] = []
+    rest: list[str] = []
+    literal = False
+    for token in argv:
+        if literal:
+            rest.append(token)
+        elif token == "--":
+            literal = True
+            rest.append(token)
+        elif token in _EXTRACT_OPTIONS:
+            options.append(token)
+        else:
+            rest.append(token)
+    return options + rest
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list and args_list[0] == "extract":
+        args_list = [args_list[0], *_hoist_options(args_list[1:])]
+
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(args_list)
     try:
         return args.func(args)
     except BrokenPipeError:

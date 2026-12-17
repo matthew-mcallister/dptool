@@ -3,8 +3,8 @@
 A Python library and CLI for exploring and ripping assets from
 **Deadly Premonition: The Director's Cut** (PC).
 
-Currently implemented: listing the contents of the game's `DPSerial` asset
-archives (`game/updata/_flink/DPSerial.001`, `.002`, `.003`).
+Currently implemented: listing and extracting the contents of the game's
+`DPSerial` asset archives (`game/updata/_flink/DPSerial.001`, `.002`, `.003`).
 
 ## Install
 
@@ -45,6 +45,42 @@ $ dpextract list game/updata/_flink -l --archive | head -3
 
 `--raw` prints the stored name verbatim (`D:\programmer_PC\main\UPDATA/BG/BG.PRM`).
 
+### Extract
+
+```sh
+# whole archive, unzip-style: extract ARCHIVE [FILE ...] OUT_DIR
+dpextract extract game/updata/_flink/DPSerial.001 out/
+
+# just some files (exact names, case-insensitive, or fnmatch patterns)
+dpextract extract game/updata/_flink/DPSerial.001 UPDATA/BG/BG.PRM out/
+dpextract extract game/updata/_flink/DPSerial.003 '*.XPC' out/
+```
+
+* No `FILE` arguments → everything in the archive is extracted.
+* Files are written under `OUT_DIR` at their in-archive path
+  (`out/UPDATA/BG/BG.PRM`); parent directories are created.
+* Members are matched as exact names first (case-insensitive; raw
+  `D:\programmer_PC\main\...` names work too), then as `fnmatch` patterns.
+  Anything that matches nothing is reported and nothing is extracted (exit 1).
+* Existing files are overwritten. `-q/--quiet` suppresses the per-file output.
+* Names containing `..` or otherwise escaping `OUT_DIR` are refused.
+* Note: `extract` takes one archive file, not a directory of parts.
+
+```
+$ dpextract extract game/updata/_flink/DPSerial.001 'UPDATA/BG/*COL*.PRM' out/
+UPDATA/BG/CLRCOL.PRM
+UPDATA/BG/COLCOL.PRM
+UPDATA/BG/FOGCOL.PRM
+UPDATA/BG/LITCOL.PRM
+UPDATA/BG/PNTCOL.PRM
+UPDATA/BG/SKYCOL.PRM
+Extracted 6 files (1.9 KB) to out/
+```
+
+`DPSerial` records store the bytes as-is, so what `extract` writes is the same
+data the game reads; container-level compression (`XPC2`, `XZP1`, ...) lives
+inside those files and is not touched yet.
+
 ## Library
 
 ```python
@@ -57,6 +93,9 @@ for entry in archive.find("*.xpc"):     # case-insensitive fnmatch
 
 data = archive.read("UPDATA/BG/BG.PRM")  # or entry.read()
 
+# extraction: whole archive, or a selection of names / patterns
+archive.extract("out/", ["UPDATA/BG/BG.PRM", "*.xpc"])
+
 # a directory of parts expands to its parts, in order
 for archive in open_archives(["game/updata/_flink"]):
     ...
@@ -68,8 +107,10 @@ for archive in open_archives(["game/updata/_flink"]):
 | --- | --- |
 | `DPSerialArchive(path)` | Parses the archive's record list on open (`archive.entries`). Supports `len()`, iteration, indexing. |
 | `.find(pattern)` | `fnmatch` match over `ArchiveEntry.name`, case-insensitive. |
-| `.read(entry_or_name)` | File contents as `bytes`. Names may be given normalized or raw. |
 | `.resolve(name)` | Entry lookup, case-insensitive. |
+| `.select(members)` | Names (exact, then patterns) → entries in archive order; `KeyError` if any member matches nothing. |
+| `.read(entry_or_name)` | File contents as `bytes`. Names may be given normalized or raw. |
+| `.extract(out_dir, members=None, *, on_file=None)` | Write entries under `out_dir` mirroring archive paths; `members=None` means all. Returns the written paths. |
 | `ArchiveEntry` | `archive`, `index`, `raw_name`, `name` (normalized), `offset`, `size`, `.read()`. |
 | `find_archive_parts(path)` | File → `[path]`; directory → sorted `DPSerial.NNN` parts. |
 | `open_archives(paths)` | List of `DPSerialArchive`, directories expanded. |
