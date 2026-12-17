@@ -1,4 +1,4 @@
-"""Tools for exploring Deadly Premonition: The Director's Cut game data."""
+"""Tools for exploring and converting Deadly Premonition: The Director's Cut game data."""
 
 from .archive import (
     ALIGNMENT,
@@ -12,6 +12,31 @@ from .archive import (
     open_archive,
     open_archives,
 )
+from .convert import (
+    ConversionError,
+    convert_dds_to_png,
+    convert_paths,
+    convert_xmd_to_gltf,
+    convert_xpc_to_images,
+    decode_dds,
+    dds_to_png,
+)
+from .xmd import (
+    MeshData,
+    XMDBone,
+    XMDFormatError,
+    XMDModel,
+    XMDShape,
+    parse_xmd,
+    unwrap_xmd,
+)
+from .xpc import (
+    XPCArchive,
+    XPCFormatError,
+    XPCResource,
+    parse_xpc,
+    resource_stem,
+)
 
 __version__ = "0.1.0"
 
@@ -21,10 +46,29 @@ __all__ = [
     "RECORD_HEADER_SIZE",
     "ArchiveEntry",
     "ArchiveFormatError",
+    "ConversionError",
     "DPSerialArchive",
+    "MeshData",
+    "XMDBone",
+    "XMDFormatError",
+    "XMDModel",
+    "XMDShape",
+    "XPCArchive",
+    "XPCFormatError",
+    "XPCResource",
+    "convert_dds_to_png",
+    "convert_paths",
+    "convert_xmd_to_gltf",
+    "convert_xpc_to_images",
+    "decode_dds",
+    "dds_to_png",
     "find_archive_parts",
     "normalize_name",
     "open_archive",
     "open_archives",
+    "parse_xmd",
+    "parse_xpc",
+    "resource_stem",
+    "unwrap_xmd",
     "__version__",
 ]

@@ -4,7 +4,8 @@ A Python library and CLI for exploring and ripping assets from
 **Deadly Premonition: The Director's Cut** (PC).
 
 Currently implemented: listing and extracting the contents of the game's
-`DPSerial` asset archives (`game/updata/_flink/DPSerial.001`, `.002`, `.003`).
+`DPSerial` asset archives (`game/updata/_flink/DPSerial.001`, `.002`, `.003`),
+and converting models (`XMD`) and textures (`XPC`/`DDS`) to glTF and PNG.
 
 ## Install
 
@@ -79,7 +80,34 @@ Extracted 6 files (1.9 KB) to out/
 
 `DPSerial` records store the bytes as-is, so what `extract` writes is the same
 data the game reads; container-level compression (`XPC2`, `XZP1`, ...) lives
-inside those files and is not touched yet.
+inside those files.
+
+### Convert
+
+```sh
+# convert one model or texture package into an output directory
+dptool convert game/updata/_flink/001/UPDATA/BG/00/00/OBL04011D.XMD out/
+dptool convert game/updata/_flink/001/UPDATA/MENU/MAIN/PS3EYE_CHECK_3.XPC out/
+
+# convert a whole directory tree recursively
+dptool convert game/updata/_flink/001/UPDATA/CHARA/01_PL/CPL011B out/
+
+# single-file destination for one model
+dptool convert model.XMD model.gltf
+```
+
+* Models (`XMD`, including `XZP1`-compressed files) become `.gltf` files with
+  meshes, normals, tangents, UVs, vertex colours, skins and skeletons.
+* Texture packages (`XPC2`) are decompressed to their DDS images and written as
+  PNG files; loose DDS files convert to PNG too.
+* When an `XMD` has a sibling `XPC` with the same base name, its textures are
+  converted alongside the model and referenced from the generated materials
+  (`<material>.png`, `<material>_N.png`, `<material>_E.png`).
+* Directory inputs are searched recursively and the output mirrors the input
+  tree. Unsupported files inside a directory are ignored.
+
+The glTF geometry buffer is embedded in the `.gltf` file, so the model file is
+self-contained apart from any external PNG textures it references.
 
 ## Library
 
@@ -116,6 +144,37 @@ for archive in open_archives(["game/updata/_flink"]):
 | `open_archives(paths)` | List of `DPSerialArchive`, directories expanded. |
 | `normalize_name(raw)` | `D:\programmer_PC\main\UPDATA/BG/BG.PRM` → `UPDATA/BG/BG.PRM`. |
 | `ArchiveFormatError` | Raised for anything that isn't a well-formed archive. |
+
+### Conversion API
+
+```python
+from dptool import (
+    XMDModel, XPCArchive,
+    convert_xmd_to_gltf, convert_xpc_to_images,
+)
+
+model = XMDModel.from_file("CPL011B.XMD")
+for shape, mesh in model.iter_meshes():
+    print(shape.name, mesh.vertex_count, mesh.triangle_count)
+
+convert_xmd_to_gltf(model, "CPL011B.gltf")
+
+textures = XPCArchive("CPL011B.XPC")
+paths = convert_xpc_to_images(textures, "out/")   # writes PNG files
+```
+
+| Object | Purpose |
+| --- | --- |
+| `XMDModel.from_file(path)` / `parse_xmd(data)` | Parse an `XMD`/`XZP1` model: materials, bones, shapes, bone palettes. |
+| `.mesh_data(shape)` | Decode a shape's vertices, normals, UVs, colours, skin weights and triangles. |
+| `XMDBone` | Bone name, parent, local matrix and inverse bind matrix. |
+| `XMDShape` | Shape name, material, palette index and buffer ranges. |
+| `XPCArchive(path)` / `parse_xpc(data)` | Parse an `XPC2` package; iterate `.resources` and `.read(resource)` for the decompressed bytes. |
+| `decode_dds(data)` / `dds_to_png(data)` | Decode DDS bytes with Pillow and re-encode as PNG. |
+| `convert_xmd_to_gltf(...)` | Write a `.gltf` file from an `XMDModel`. |
+| `convert_xpc_to_images(...)` | Write PNG files for every DDS resource in an `XPCArchive`. |
+| `convert_paths(inputs, output)` | High-level file/directory conversion used by `dptool convert`. |
+| `XMDFormatError`, `XPCFormatError`, `ConversionError` | Raised for malformed input or failed conversions. |
 
 Entries are validated while parsing: the name must be NUL-terminated, the
 padding bytes must be `0xCC`/`0x00`, and the walk must land exactly on

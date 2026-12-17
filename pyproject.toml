@@ -9,6 +9,11 @@ description = "Explore and rip assets from Deadly Premonition: The Director's Cu
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.24",
+    "Pillow>=9.0",
+    "gltflib>=1.0",
+]
 
 [project.scripts]
 dptool = "dptool.cli:main"

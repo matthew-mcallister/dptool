@@ -1,0 +1,477 @@
+"""Tests for XMD/XPC parsing and the ``dptool convert`` command."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import struct
+import zlib
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from dptool import (
+    ConversionError,
+    XMDFormatError,
+    XMDModel,
+    XPCArchive,
+    XPCFormatError,
+    convert_paths,
+    convert_xmd_to_gltf,
+    convert_xpc_to_images,
+    decode_dds,
+    dds_to_png,
+    parse_xmd,
+    parse_xpc,
+)
+from dptool.cli import main
+
+
+def make_dds(width: int = 2, height: int = 2) -> bytes:
+    pixels = [(255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255), (255, 255, 255, 255)]
+    pixel_data = bytearray()
+    for r, g, b, a in (pixels * ((width * height + 3) // 4))[: width * height]:
+        pixel_data += bytes([b, g, r, a])
+    header = bytearray(128)
+    header[0:4] = b"DDS "
+    struct.pack_into("<I", header, 4, 124)
+    struct.pack_into("<I", header, 8, 0x1007)
+    struct.pack_into("<I", header, 12, height)
+    struct.pack_into("<I", header, 16, width)
+    struct.pack_into("<I", header, 20, width * 4)
+    struct.pack_into("<I", header, 76, 32)
+    struct.pack_into("<I", header, 80, 0x41)
+    struct.pack_into("<I", header, 88, 32)
+    struct.pack_into("<I", header, 92, 0x00FF0000)
+    struct.pack_into("<I", header, 96, 0x0000FF00)
+    struct.pack_into("<I", header, 100, 0x000000FF)
+    struct.pack_into("<I", header, 104, 0xFF000000)
+    struct.pack_into("<I", header, 108, 0x1000)
+    return bytes(header) + bytes(pixel_data)
+
+
+def make_xpc(resources: list[tuple[str, bytes, bool]]) -> bytes:
+    definition_offset = 64
+    data_offset = definition_offset + len(resources) * 32
+    definitions = bytearray()
+    payloads = bytearray()
+    for name, data, compressed in resources:
+        encoded = zlib.compress(data) if compressed else data
+        name_bytes = name.encode("cp932")[:16].ljust(16, b"\0")
+        offset = data_offset + len(payloads)
+        definitions += name_bytes
+        definitions += struct.pack(
+            "<IIHHI", offset if encoded else 0, len(encoded), 3, int(compressed), 0
+        )
+        if encoded:
+            payloads += encoded
+    total_size = definition_offset + len(definitions) + len(payloads)
+    header = bytearray(definition_offset)
+    header[0:4] = b"XPC2"
+    struct.pack_into("<I", header, 4, total_size)
+    struct.pack_into("<H", header, 8, len(resources))
+    struct.pack_into("<I", header, 32, definition_offset)
+    struct.pack_into("<I", header, 36, definition_offset + len(definitions))
+    return bytes(header) + bytes(definitions) + bytes(payloads)
+
+
+def _pack_name(name: str, width: int) -> bytes:
+    return name.encode("cp932")[:width].ljust(width, b"\0")
+
+
+def make_xmd(
+    *,
+    layout: str = "half20",
+    compressed: bool = False,
+    material_name: str = "MAT",
+    shape_name: str = "TRI",
+) -> bytes:
+    element_stride = {"half20": 20, "float24": 24, "float20": 20}[layout]
+    if layout == "half20":
+        element = bytearray()
+        for x, y, z, u, v, joint in (
+            (0.0, 0.0, 0.0, 0.0, 0.0, 1),
+            (1.0, 0.0, 0.0, 1.0, 0.0, 0),
+            (0.0, 1.0, 0.0, 0.0, 1.0, 0),
+            (1.0, 1.0, 0.0, 1.0, 1.0, 1),
+        ):
+            element += struct.pack("<3e", x, y, z)
+            element += b"\0\0"
+            element += struct.pack("<2e", u, v)
+            element += bytes([joint, 0, 0, 0, 100, 0, 0, 0])
+    else:
+        element = bytearray()
+        for x, y, z, u, v, joint in (
+            (0.0, 0.0, 0.0, 0.0, 0.0, 1),
+            (1.0, 0.0, 0.0, 1.0, 0.0, 0),
+            (0.0, 1.0, 0.0, 0.0, 1.0, 0),
+            (1.0, 1.0, 0.0, 1.0, 1.0, 1),
+        ):
+            element += struct.pack("<3f", x, y, z)
+            element += struct.pack("<2e", u, v)
+            if layout == "float24":
+                element += bytes([joint, 0, 0, 0, 100, 0, 0, 0])
+            else:
+                element += bytes([joint, 0, 0, 0])
+
+    indices = struct.pack("<4H", 0, 1, 2, 3)
+
+    normal_skin = bytearray()
+    for _ in range(4):
+        normal_skin += struct.pack("<3e", 0.0, 0.0, 1.0)
+        normal_skin += struct.pack("<3e", 1.0, 0.0, 0.0)
+
+    materials = _pack_name(material_name, 16)
+
+    bones = bytearray()
+    identity = (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    )
+    local_child = (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 2.0, 0.0, 1.0,
+    )
+    inv_child = (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, -2.0, 0.0, 1.0,
+    )
+    for name, parent, local, inverse in (
+        ("M_ROOT", 0xFF, identity, identity),
+        ("M_CHILD", 0, local_child, inv_child),
+    ):
+        bones += _pack_name(name, 15) + bytes([parent])
+        bones += struct.pack("<16f", *local)
+        bones += struct.pack("<16f", *inverse)
+
+    shape = bytearray(80)
+    shape[0:14] = _pack_name(shape_name, 14)
+    struct.pack_into("<HhhI", shape, 14, 0, -1, 1, 0)
+    struct.pack_into("<7f", shape, 24, 0.5, 0.5, 0.0, 0.5, 0.5, 0.0, 1.0)
+    struct.pack_into("<5I", shape, 52, 4, 4, 0, 0, 0x100)
+
+    palette = bytearray(80)
+    struct.pack_into("<HH", palette, 0, 0, 2)
+    palette[4] = 0
+    palette[5] = 1
+    palette[6:80] = b"\xff" * 74
+
+    sections = [
+        materials,
+        bytes(bones),
+        bytes(shape),
+        bytes(palette),
+        indices,
+        bytes(element),
+        bytes(normal_skin),
+    ]
+    offsets = []
+    cursor = 172
+    for section in sections:
+        offsets.append(cursor)
+        cursor += len(section)
+    (
+        material_offset,
+        bone_offset,
+        shape_offset,
+        palette_offset,
+        index_base,
+        element_base,
+        normal_skin_base,
+    ) = offsets
+
+    header = bytearray(172)
+    header[0:4] = b"XMD3"
+    struct.pack_into("<II", header, 4, cursor, 4)
+    struct.pack_into("<I", header, 12, 4)
+    struct.pack_into("<HH", header, 40, 1, 2)
+    struct.pack_into("<I", header, 44, 1)
+    header[52] = 0 if layout == "float20" else 1
+    header[57] = element_stride
+    header[58] = 12
+    struct.pack_into("<H", header, 90, 1)
+    struct.pack_into("<I", header, 92, 2)
+    struct.pack_into("<III", header, 100, material_offset, bone_offset, shape_offset)
+    struct.pack_into("<III", header, 140, index_base, element_base, normal_skin_base)
+    struct.pack_into("<I", header, 168, palette_offset)
+
+    payload = bytes(header) + b"".join(sections)
+    if not compressed:
+        return payload
+
+    compressed_payload = zlib.compress(payload)
+    wrapper = bytearray(16)
+    wrapper[0:4] = b"XZP1"
+    struct.pack_into("<III", wrapper, 4, 16 + len(compressed_payload), len(compressed_payload), len(payload))
+    return bytes(wrapper) + compressed_payload
+
+
+def _decode_gltf_buffer(gltf_data: dict) -> bytes:
+    uri = gltf_data["buffers"][0]["uri"]
+    assert uri.startswith("data:")
+    return base64.b64decode(uri.split(",", 1)[1])
+
+
+# -- XMD ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("layout", ["half20", "float24", "float20"])
+def test_parse_xmd_layouts(layout: str) -> None:
+    model = parse_xmd(make_xmd(layout=layout))
+    assert model.vertex_layout == layout
+    assert [bone.name for bone in model.bones] == ["M_ROOT", "M_CHILD"]
+    assert model.bones[0].parent is None
+    assert model.bones[1].parent == 0
+    assert model.material_names == ["MAT"]
+    shape = model.shapes[0]
+    assert shape.name == "TRI"
+    assert shape.material_index == 0
+    assert shape.palette_index == 0
+
+    mesh = model.mesh_data(shape)
+    assert mesh.vertex_count == 4
+    assert mesh.triangle_count == 2
+    assert mesh.positions.tolist() == [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+    ]
+    assert mesh.uvs.tolist() == [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+    assert mesh.normals is not None
+    assert mesh.normals[0].tolist() == [0.0, 0.0, 1.0]
+    assert mesh.tangents is not None
+    assert mesh.tangents[0].tolist() == [1.0, 0.0, 0.0]
+    assert mesh.colors is None
+    assert mesh.joints is not None
+    assert mesh.weights is not None
+    assert mesh.joints[:, 0].tolist() == [1, 0, 0, 1]
+    assert mesh.weights[:, 0].tolist() == [1.0, 1.0, 1.0, 1.0]
+    # triangle strip (0, 1, 2, 3) becomes (0, 1, 2) and (2, 1, 3)
+    assert mesh.indices.tolist() == [[0, 1, 2], [2, 1, 3]]
+
+
+def test_parse_xmd_compressed_wrapper() -> None:
+    model = parse_xmd(make_xmd(compressed=True))
+    mesh = model.mesh_data(0)
+    assert mesh.positions[1].tolist() == [1.0, 0.0, 0.0]
+
+
+def test_parse_xmd_rejects_bad_magic() -> None:
+    with pytest.raises(XMDFormatError):
+        parse_xmd(b"nope" * 64)
+
+
+def test_convert_xmd_to_gltf(tmp_path: Path) -> None:
+    model = parse_xmd(make_xmd())
+    output = tmp_path / "model.gltf"
+    convert_xmd_to_gltf(model, output)
+
+    data = json.loads(output.read_text())
+    assert data["asset"]["version"] == "2.0"
+    assert data["meshes"][0]["name"] == "TRI"
+    primitive = data["meshes"][0]["primitives"][0]
+    assert primitive["mode"] == 4
+    attributes = primitive["attributes"]
+    for key in ("POSITION", "NORMAL", "TANGENT", "TEXCOORD_0", "JOINTS_0", "WEIGHTS_0"):
+        assert key in attributes
+    assert "COLOR_0" not in attributes
+    assert data["materials"][0]["name"] == "MAT"
+
+    # bone nodes come first; shape node references the skin
+    assert [node["name"] for node in data["nodes"][:2]] == ["M_ROOT", "M_CHILD"]
+    assert data["nodes"][0]["children"] == [1]
+    assert data["nodes"][1]["matrix"][12:15] == [0.0, 2.0, 0.0]
+    shape_node = data["nodes"][2]
+    assert shape_node["name"] == "TRI"
+    assert shape_node["skin"] == 0
+
+    skin = data["skins"][0]
+    assert skin["joints"] == [0, 1]
+    assert skin["skeleton"] == 0
+    assert len(data["accessors"]) == 8
+    inverse_accessor = data["accessors"][skin["inverseBindMatrices"]]
+    assert inverse_accessor["type"] == "MAT4"
+    assert inverse_accessor["count"] == 2
+
+    buffer = _decode_gltf_buffer(data)
+    position_view = data["bufferViews"][attributes["POSITION"]]
+    start = position_view["byteOffset"]
+    positions = struct.unpack_from("<12f", buffer, start)
+    assert positions[:3] == (0.0, 0.0, 0.0)
+
+
+def test_xmd_gltf_links_textures(tmp_path: Path) -> None:
+    model = parse_xmd(make_xmd())
+    output = tmp_path / "model.gltf"
+    convert_xmd_to_gltf(
+        model,
+        output,
+        textures={
+            "MAT": "mat.png",
+            "MAT_N": "mat_n.png",
+            "MAT_E": "mat_e.png",
+        },
+    )
+    gltf = json.loads(output.read_text())
+    assert [image["uri"] for image in gltf["images"]] == ["mat.png", "mat_n.png", "mat_e.png"]
+    material = gltf["materials"][0]
+    assert material["pbrMetallicRoughness"]["baseColorTexture"]["index"] == 0
+    assert material["normalTexture"]["index"] == 1
+    assert material["emissiveTexture"]["index"] == 2
+
+
+# -- XPC / DDS ------------------------------------------------------------
+
+
+def test_parse_xpc_and_read_resources() -> None:
+    dds = make_dds()
+    container = make_xpc(
+        [
+            ("FIRST.DDS", dds, True),
+            ("", b"", False),
+            ("SECOND_N", dds, False),
+        ]
+    )
+    archive = parse_xpc(container)
+    assert [resource.name for resource in archive] == ["FIRST.DDS", "SECOND_N"]
+    assert archive[0].compressed and not archive[1].compressed
+    assert archive.read(0) == dds
+    assert archive.read("FIRST") == dds
+    assert archive.read("SECOND_N") == dds
+    assert archive[0].stem == "FIRST"
+
+
+def test_parse_xpc_rejects_bad_file() -> None:
+    with pytest.raises(XPCFormatError):
+        XPCArchive.from_bytes(b"not an xpc" * 16)
+
+
+def test_dds_conversion() -> None:
+    dds = make_dds(3, 2)
+    image = decode_dds(dds)
+    assert image.size == (3, 2)
+    png = dds_to_png(dds)
+    decoded = Image.open(io.BytesIO(png))
+    assert decoded.format == "PNG"
+    assert decoded.size == (3, 2)
+    with pytest.raises(ConversionError):
+        decode_dds(b"not dds")
+
+
+def test_convert_xpc_to_images(tmp_path: Path) -> None:
+    dds = make_dds()
+    container = make_xpc(
+        [
+            ("FIRST.DDS", dds, True),
+            ("", b"", False),
+            ("SECOND_N.DDS", dds, False),
+        ]
+    )
+    written = convert_xpc_to_images(container, tmp_path)
+    assert [path.name for path in written] == ["FIRST.png", "SECOND_N.png"]
+    for path in written:
+        assert Image.open(path).size == (2, 2)
+
+
+# -- high-level paths -----------------------------------------------------
+
+
+def test_convert_paths_model_with_sibling_textures(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "MODEL.XMD").write_bytes(make_xmd(compressed=True, material_name="MAT"))
+    (source / "MODEL.XPC").write_bytes(
+        make_xpc(
+            [
+                ("MAT.DDS", make_dds(), True),
+                ("MAT_N.DDS", make_dds(), True),
+                ("MAT_S.DDS", make_dds(), True),
+            ]
+        )
+    )
+
+    out = tmp_path / "out"
+    written = convert_paths([source / "MODEL.XMD"], out)
+    names = sorted(path.name for path in written)
+    assert names == ["MAT.png", "MAT_N.png", "MAT_S.png", "MODEL.gltf"]
+    gltf = json.loads((out / "MODEL.gltf").read_text())
+    assert [image["uri"] for image in gltf["images"]] == ["MAT.png", "MAT_N.png"]
+
+
+def test_convert_paths_directory_mirrors_tree(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    nested = source / "a" / "b"
+    nested.mkdir(parents=True)
+    (nested / "MODEL.XMD").write_bytes(make_xmd())
+    (source / "TEX.XPC").write_bytes(make_xpc([("TEX.DDS", make_dds(), True)]))
+    (source / "ignored.txt").write_text("skip me")
+
+    out = tmp_path / "out"
+    written = convert_paths([source], out)
+    assert (out / "a" / "b" / "MODEL.gltf").is_file()
+    assert (out / "TEX.png").is_file()
+    assert {path.relative_to(out).as_posix() for path in written} == {
+        "a/b/MODEL.gltf",
+        "TEX.png",
+    }
+
+
+# -- CLI ------------------------------------------------------------------
+
+
+def test_cli_convert_single_model(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    xmd = tmp_path / "MODEL.XMD"
+    xmd.write_bytes(make_xmd())
+    out = tmp_path / "out"
+    assert main(["convert", str(xmd), str(out)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == ["MODEL.gltf", f"Converted 1 file to {out}"]
+    assert (out / "MODEL.gltf").is_file()
+
+
+def test_cli_convert_to_file_and_quiet(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    xmd = tmp_path / "MODEL.XMD"
+    xmd.write_bytes(make_xmd())
+    out = tmp_path / "model.gltf"
+    assert main(["convert", str(xmd), str(out), "-q"]) == 0
+    assert capsys.readouterr().out == ""
+    assert out.is_file()
+
+
+def test_cli_convert_png_and_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "TEX.XPC").write_bytes(make_xpc([("TEX.DDS", make_dds(), True)]))
+    out = tmp_path / "out"
+    assert main(["convert", str(src), str(out)]) == 0
+    assert (out / "TEX.png").is_file()
+    assert "Converted 1 file" in capsys.readouterr().out
+
+
+def test_cli_convert_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = tmp_path / "bad.bin"
+    bad.write_bytes(b"nope" * 32)
+    assert main(["convert", str(bad), str(tmp_path / "out")]) == 1
+    assert "unsupported" in capsys.readouterr().err
+
+    good = tmp_path / "MODEL.XMD"
+    good.write_bytes(make_xmd())
+    bad_xmd = tmp_path / "BROKEN.XMD"
+    bad_xmd.write_bytes(b"not really xmd")
+    assert main(["convert", str(bad_xmd), str(tmp_path / "out")]) == 1
+    assert "error" in capsys.readouterr().err

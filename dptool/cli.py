@@ -16,14 +16,17 @@ from .archive import (
     DPSerialArchive,
     open_archives,
 )
+from .convert import ConversionError, convert_paths
+from .xmd import XMDFormatError
+from .xpc import XPCFormatError
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dptool",
         description=(
-            "Explore and rip assets from Deadly Premonition: The Director's Cut "
-            "(DPSerial archives)."
+            "Explore, extract and convert assets from Deadly Premonition: "
+            "The Director's Cut."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -113,6 +116,39 @@ def _build_parser() -> argparse.ArgumentParser:
     extracting.add_argument(
         "-q", "--quiet", action="store_true",
         help="do not print the extracted files",
+    )
+
+    converting = subparsers.add_parser(
+        "convert",
+        help="convert models and textures to standard formats",
+        description=(
+            "Convert Deadly Premonition models (XMD) to glTF and textures "
+            "(XPC/DDS) to PNG.  Directories are searched recursively and the "
+            "output tree mirrors the input tree."
+        ),
+        epilog=(
+            "examples:\n"
+            "  dptool convert model.XMD out/\n"
+            "  dptool convert textures.XPC out/\n"
+            "  dptool convert game/updata/_flink/001/UPDATA/CHARA out/\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    converting.set_defaults(func=_cmd_convert)
+    converting.add_argument(
+        "inputs",
+        nargs="+",
+        metavar="INPUT",
+        help="XMD, XPC or DDS file, or a directory to convert recursively",
+    )
+    converting.add_argument(
+        "output",
+        metavar="OUTPUT",
+        help="output directory (or .gltf/.png destination for a single file)",
+    )
+    converting.add_argument(
+        "-q", "--quiet", action="store_true",
+        help="do not print the converted files",
     )
     return parser
 
@@ -206,17 +242,36 @@ def _cmd_extract(args: argparse.Namespace) -> int:
     return 0
 
 
-#: Options accepted by ``extract``; all are toggles, so they can be hoisted.
-_EXTRACT_OPTIONS = frozenset({"-q", "--quiet", "-h", "--help"})
+def _cmd_convert(args: argparse.Namespace) -> int:
+    written = convert_paths(args.inputs, args.output)
+    if not args.quiet:
+        root = Path(args.output)
+        for path in written:
+            if root.is_file() and path.resolve() == root.resolve():
+                display = str(path)
+            else:
+                try:
+                    display = path.relative_to(root).as_posix()
+                except ValueError:
+                    display = str(path)
+            print(display)
+        noun = "file" if len(written) == 1 else "files"
+        print(f"Converted {len(written)} {noun} to {args.output}")
+    return 0
+
+
+#: Options accepted by position-sensitive commands; all are toggles, so they
+#: can be hoisted ahead of the positionals.
+_HOISTED_OPTIONS = frozenset({"-q", "--quiet", "-h", "--help"})
 
 
 def _hoist_options(argv: Sequence[str]) -> list[str]:
-    """Move ``extract`` options in front of the positionals.
+    """Move position-sensitive options in front of the positionals.
 
     argparse cannot match options sandwiched between a ``nargs="*"``
     positional and the positional that follows it, so
-    ``extract a.001 file -q out`` would fail.  Every ``extract`` option is a
-    bare flag, which makes hoisting them ahead of the positionals safe.
+    ``extract a.001 file -q out`` would fail.  The hoisted options are all
+    bare flags, which makes hoisting them ahead of the positionals safe.
     """
     options: list[str] = []
     rest: list[str] = []
@@ -227,7 +282,7 @@ def _hoist_options(argv: Sequence[str]) -> list[str]:
         elif token == "--":
             literal = True
             rest.append(token)
-        elif token in _EXTRACT_OPTIONS:
+        elif token in _HOISTED_OPTIONS:
             options.append(token)
         else:
             rest.append(token)
@@ -236,7 +291,7 @@ def _hoist_options(argv: Sequence[str]) -> list[str]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
-    if args_list and args_list[0] == "extract":
+    if args_list and args_list[0] in {"extract", "convert"}:
         args_list = [args_list[0], *_hoist_options(args_list[1:])]
 
     parser = _build_parser()
@@ -249,7 +304,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         devnull = os.open(os.devnull, os.O_WRONLY)
         os.dup2(devnull, sys.stdout.fileno())
         return 0
-    except (ArchiveFormatError, OSError) as exc:
+    except (
+        ArchiveFormatError,
+        XMDFormatError,
+        XPCFormatError,
+        ConversionError,
+        OSError,
+    ) as exc:
         print(f"dptool: error: {exc}", file=sys.stderr)
         return 1
 
