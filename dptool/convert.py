@@ -311,8 +311,7 @@ def _build_materials(
         material = Material(
             name=name,
             pbrMetallicRoughness=pbr,
-            alphaMode="MASK",
-            alphaCutoff=0.8,
+            alphaMode="BLEND",
         )
         if normal:
             material.normalTexture = NormalTextureInfo(index=texture_index(normal))

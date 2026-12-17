@@ -449,8 +449,8 @@ def test_xmd_gltf_links_textures(tmp_path: Path) -> None:
     ]
     assert gltf["extensionsUsed"] == ["KHR_materials_specular"]
     material = gltf["materials"][0]
-    assert material["alphaMode"] == "MASK"
-    assert material["alphaCutoff"] == 0.8
+    assert material["alphaMode"] == "BLEND"
+    assert "alphaCutoff" not in material
     assert material["pbrMetallicRoughness"]["baseColorTexture"]["index"] == 0
     assert material["normalTexture"]["index"] == 1
     assert material["emissiveTexture"]["index"] == 3
