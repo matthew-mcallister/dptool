@@ -118,6 +118,36 @@ def make_xpc_materials(
     return bytes(header) + bytes(definitions) + bytes(payloads)
 
 
+def make_xpc1(resources: list[tuple[str, bytes]]) -> bytes:
+    slots = 4
+    material_count = len(resources)
+    definition_offset = 48
+    data_offset = definition_offset + material_count * slots * 32
+    definitions = bytearray(material_count * slots * 32)
+    payloads = bytearray()
+    for block, (name, data) in enumerate(resources):
+        for slot in range(slots):
+            entry = (block * slots + slot) * 32
+            if slot == 0:
+                definitions[entry : entry + 16] = name.encode("cp932")[:16].ljust(
+                    16, b"\0"
+                )
+            elif slot not in (2, 3):
+                continue
+            offset = data_offset + len(payloads)
+            struct.pack_into(
+                "<IIHHI", definitions, entry + 16, offset, len(data), 0, 0, 0
+            )
+            payloads += data
+    total_size = data_offset + len(payloads)
+    header = bytearray(definition_offset)
+    header[0:4] = b"XPC1"
+    struct.pack_into("<I", header, 4, total_size)
+    struct.pack_into("<HH", header, 8, material_count, slots)
+    struct.pack_into("<II", header, 32, definition_offset, data_offset)
+    return bytes(header) + bytes(definitions) + bytes(payloads)
+
+
 def _pack_name(name: str, width: int) -> bytes:
     return name.encode("cp932")[:width].ljust(width, b"\0")
 
@@ -412,6 +442,8 @@ def test_xmd_gltf_links_textures(tmp_path: Path) -> None:
     gltf = json.loads(output.read_text())
     assert [image["uri"] for image in gltf["images"]] == ["mat.png", "mat_n.png", "mat_e.png"]
     material = gltf["materials"][0]
+    assert material["alphaMode"] == "MASK"
+    assert material["alphaCutoff"] == 0.8
     assert material["pbrMetallicRoughness"]["baseColorTexture"]["index"] == 0
     assert material["normalTexture"]["index"] == 1
     assert material["emissiveTexture"]["index"] == 2
@@ -462,6 +494,19 @@ def test_parse_xpc_material_blocks() -> None:
     assert archive.read(archive[2]) == dds
 
 
+def test_parse_legacy_xpc1_material_blocks() -> None:
+    dds = make_dds()
+    container = make_xpc1([("FIRST.DDS", dds), ("SECOND.DDS", dds)])
+    archive = parse_xpc(container)
+    assert archive.material_count == 2
+    assert archive.slots_per_material == 4
+    assert archive.material_names == ["FIRST", "SECOND"]
+    assert [resource.name for resource in archive] == ["FIRST.DDS", "SECOND.DDS"]
+    assert [resource.slot for resource in archive] == [0, 0]
+    assert archive.read(archive[0]) == dds
+    assert archive.read(archive[1]) == dds
+
+
 def test_parse_xpc_rejects_bad_file() -> None:
     with pytest.raises(XPCFormatError):
         XPCArchive.from_bytes(b"not an xpc" * 16)
@@ -497,6 +542,12 @@ def test_dds_conversion() -> None:
     assert decoded.convert("RGBA").tobytes() == image.convert("RGBA").tobytes()
     with pytest.raises(ConversionError):
         decode_dds(b"not dds")
+
+
+def test_dds_conversion_repairs_bogus_header_size() -> None:
+    dds = bytearray(make_dds(3, 2))
+    struct.pack_into("<I", dds, 4, 24)
+    assert decode_dds(bytes(dds)).size == (3, 2)
 
 
 def test_convert_xpc_to_images(tmp_path: Path) -> None:

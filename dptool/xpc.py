@@ -1,7 +1,9 @@
-"""Reader for Deadly Premonition ``XPC`` texture packages (magic ``XPC2``).
+"""Reader for Deadly Premonition ``XPC`` texture packages (``XPC1``/``XPC2``).
 
-An XPC2 package stores resources in up to five slots per material.  The
-material block table is also the namespace used by XMD shape material IDs.
+An XPC package stores resources in slots per material block.  XPC2 packages
+use up to five slots; legacy XPC1 packages use four and may contain unnamed
+thumbnail images.  The material block table is also the namespace used by XMD
+shape material IDs.
 """
 
 from __future__ import annotations
@@ -21,7 +23,9 @@ __all__ = [
 ]
 
 _XPC_MAGIC = b"XPC2"
+_XPC1_MAGIC = b"XPC1"
 _HEADER_SIZE = 40
+_XPC1_HEADER_SIZE = 48
 _DEFINITION_SIZE = 32
 _MAX_SLOTS_PER_MATERIAL = 5
 _NAME_ENCODING = "cp932"
@@ -127,9 +131,12 @@ class XPCArchive:
         )
 
     def _parse(self) -> None:
-        header = self._read(0, _HEADER_SIZE, "not an XPC2 package")
+        header = self._read(0, _HEADER_SIZE, "not an XPC package")
+        if header[:4] == _XPC1_MAGIC:
+            self._parse_xpc1(header)
+            return
         if header[:4] != _XPC_MAGIC:
-            raise XPCFormatError("not an XPC2 package")
+            raise XPCFormatError("not an XPC package")
 
         resource_count = struct.unpack_from("<H", header, 8)[0]
         material_count = struct.unpack_from("<H", header, 10)[0]
@@ -184,6 +191,52 @@ class XPCArchive:
             if resource is not None:
                 self.resources.append(resource)
 
+    def _parse_xpc1(self, header: bytes) -> None:
+        resource_count = struct.unpack_from("<H", header, 8)[0]
+        slots_per_material = struct.unpack_from("<H", header, 10)[0]
+        definition_offset = struct.unpack_from("<I", header, 32)[0]
+        data_offset = struct.unpack_from("<I", header, 36)[0]
+        if definition_offset < _XPC1_HEADER_SIZE:
+            raise XPCFormatError("resource table lies outside the file")
+        if (
+            not slots_per_material
+            or slots_per_material > _MAX_SLOTS_PER_MATERIAL
+            or data_offset < definition_offset
+        ):
+            raise XPCFormatError("unsupported XPC1 material table")
+        block_size = slots_per_material * _DEFINITION_SIZE
+        table_size = data_offset - definition_offset
+        if table_size % block_size:
+            raise XPCFormatError("XPC1 material table has an invalid size")
+        material_count = table_size // block_size
+        table = self._read(
+            definition_offset, table_size, "material table lies outside the file"
+        )
+        self.material_count = material_count
+        self.slots_per_material = slots_per_material
+        self.material_names = [""] * material_count
+        for block in range(material_count):
+            block_start = block * block_size
+            for slot in range(slots_per_material):
+                start = block_start + slot * _DEFINITION_SIZE
+                resource = self._parse_definition(
+                    table,
+                    start,
+                    material_index=block,
+                    slot=slot,
+                    require_name=True,
+                )
+                if resource is None:
+                    continue
+                self.resources.append(resource)
+                if not self.material_names[block]:
+                    self.material_names[block] = resource.stem
+        if resource_count and len(self.resources) != resource_count:
+            raise XPCFormatError(
+                f"header says {resource_count} resources, "
+                f"found {len(self.resources)}"
+            )
+
     def _parse_definition(
         self,
         table: bytes,
@@ -191,6 +244,7 @@ class XPCArchive:
         *,
         material_index: int | None,
         slot: int | None,
+        require_name: bool = False,
     ) -> XPCResource | None:
         raw_name = table[start : start + 16].split(b"\0", 1)[0]
         name = raw_name.decode(_NAME_ENCODING, errors="replace")
@@ -198,6 +252,8 @@ class XPCArchive:
             "<IIHHI", table, start + 16
         )
         if compressed_size == 0 and offset == 0:
+            return None
+        if require_name and not name:
             return None
         if offset + compressed_size > self._size:
             raise XPCFormatError(f"resource {name!r} lies outside the file")

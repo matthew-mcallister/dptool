@@ -10,6 +10,7 @@ import base64
 import io
 import os
 import re
+import struct
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,7 +56,7 @@ __all__ = [
 
 _DDS_MAGIC = b"DDS "
 _XMD_MAGICS = (b"XMD2", b"XMD3", b"XZP1")
-_XPC_MAGIC = b"XPC2"
+_XPC_MAGICS = (b"XPC1", b"XPC2")
 
 # LastPNG level 2 is much faster than zlib compression while producing
 # smaller PNGs than Pillow's default level 6.
@@ -85,6 +86,12 @@ def decode_dds(data: bytes) -> Image.Image:
     """Decode DDS bytes into a Pillow image."""
     if data[:4] != _DDS_MAGIC:
         raise ConversionError(f"not a DDS image (magic {data[:4]!r})")
+    # Some game DDS files carry a bogus header-size field but are otherwise
+    # standard headers that Pillow decodes once the size is corrected.
+    if len(data) >= 128 and struct.unpack_from("<I", data, 4)[0] != 124:
+        patched = bytearray(data)
+        struct.pack_into("<I", patched, 4, 124)
+        data = bytes(patched)
     try:
         with Image.open(io.BytesIO(data)) as image:
             image.load()
@@ -299,7 +306,12 @@ def _build_materials(
         )
         if diffuse:
             pbr.baseColorTexture = TextureInfo(index=texture_index(diffuse))
-        material = Material(name=name, pbrMetallicRoughness=pbr)
+        material = Material(
+            name=name,
+            pbrMetallicRoughness=pbr,
+            alphaMode="MASK",
+            alphaCutoff=0.8,
+        )
         if normal:
             material.normalTexture = NormalTextureInfo(index=texture_index(normal))
         if emissive:
@@ -610,7 +622,7 @@ def _detect_kind(path: Path, data: bytes | None = None) -> str | None:
     magic = data[:4]
     if magic in _XMD_MAGICS:
         return "xmd"
-    if magic == _XPC_MAGIC:
+    if magic in _XPC_MAGICS:
         return "xpc"
     if magic == _DDS_MAGIC:
         return "dds"

@@ -98,8 +98,8 @@ dptool convert model.XMD model.gltf
 
 * Models (`XMD`, including `XZP1`-compressed files) become `.gltf` files with
   meshes, normals, tangents, UVs, vertex colours, skins and skeletons.
-* Texture packages (`XPC2`) are decompressed to their DDS images and written as
-  PNG files; loose DDS files convert to PNG too.
+* Texture packages (`XPC1`/`XPC2`) are decompressed to their DDS images and
+  written as PNG files; loose DDS files convert to PNG too.
 * When an `XMD` has a companion `XPC`, its textures are converted and
   referenced from the generated materials (`<material>.png`,
   `<material>_N.png`, `<material>_S.png`, `<material>_E.png`). Companions are
@@ -176,7 +176,7 @@ paths = convert_xpc_to_images(textures, "out/")   # writes PNG files
 | `XMDBone` | Bone name, parent, local matrix and inverse bind matrix. |
 | `XMDShape` | Shape name, XPC material ID (`material_index`), palette index and buffer ranges. |
 | `XMDModel.material_index_for_id(id)` | Resolve an XPC material ID to an index in `material_names`. |
-| `XPCArchive(path)` / `parse_xpc(data)` | Parse an `XPC2` package; iterate `.resources` and `.read(resource)` for the decompressed bytes. Also exposes `material_count`, `slots_per_material`, `material_names` and `.material_resources(index)`; each resource records its `material_index` and `slot`. `XPCArchive.read_material_names(path)` reads only the material table. |
+| `XPCArchive(path)` / `parse_xpc(data)` | Parse an `XPC1`/`XPC2` package; iterate `.resources` and `.read(resource)` for the decompressed bytes. Also exposes `material_count`, `slots_per_material`, `material_names` and `.material_resources(index)`; each resource records its `material_index` and `slot`. `XPCArchive.read_material_names(path)` reads only the material table. |
 | `decode_dds(data)` / `dds_to_png(data)` | Decode DDS bytes with Pillow and re-encode as PNG with LastPNG. |
 | `convert_xmd_to_gltf(...)` | Write a `.gltf` file from an `XMDModel`. Optionally takes `materials` (`MaterialSpec` list) and a `material_map` from XMD material IDs to glTF material indices. |
 | `convert_xpc_to_images(...)` | Write PNG files for every DDS resource in an `XPCArchive`. |
@@ -254,7 +254,9 @@ emissive). `XMDModel.material_index_for_id()` remains available to map an ID
 back to the local material-name list when the full table is not available.
 
 Legacy `XMD2` models use a 144-byte header, 64-byte shape records, and fixed
-point (`int16 / 32767`) normals and tangents.
+point (`int16 / 32767`) normals and tangents. Legacy `XPC1` packages use a
+48-byte header with four slots per material; their unnamed thumbnail entries
+are ignored.
 
 ## Tests
 
