@@ -70,10 +70,13 @@ class XPCArchive:
 
     def __init__(self, source: str | os.PathLike[str] | bytes | bytearray) -> None:
         if isinstance(source, (bytes, bytearray)):
-            data = bytes(source)
+            self._data: bytes | None = bytes(source)
+            self._path: Path | None = None
+            self._size = len(self._data)
         else:
-            data = Path(source).read_bytes()
-        self._data = data
+            self._data = None
+            self._path = Path(source)
+            self._size = self._path.stat().st_size
         self.resources: list[XPCResource] = []
         self.material_count = 0
         self.slots_per_material = 0
@@ -93,45 +96,9 @@ class XPCArchive:
     def read_material_names(cls, path: str | os.PathLike[str]) -> list[str]:
         """Read only the material-block names from an XPC file.
 
-        Returns an empty list for packages without material blocks.  This
-        avoids loading the resource payloads when scanning many packages.
+        Returns an empty list for packages without material blocks.
         """
-        with open(path, "rb") as handle:
-            header = handle.read(_HEADER_SIZE)
-            if len(header) < _HEADER_SIZE or header[:4] != _XPC_MAGIC:
-                raise XPCFormatError("not an XPC2 package")
-            material_count, slots_per_material = struct.unpack_from(
-                "<HH", header, 10
-            )
-            if not material_count or not slots_per_material:
-                return []
-            if slots_per_material > _MAX_SLOTS_PER_MATERIAL:
-                raise XPCFormatError(
-                    f"unexpected {slots_per_material} resource slots per material"
-                )
-            definition_offset = struct.unpack_from("<I", header, 32)[0]
-            if definition_offset < _HEADER_SIZE:
-                raise XPCFormatError("resource table lies outside the file")
-            table_size = material_count * slots_per_material * _DEFINITION_SIZE
-            handle.seek(definition_offset)
-            table = handle.read(table_size)
-            if len(table) < table_size:
-                raise XPCFormatError("material table lies outside the file")
-
-        names = [""] * material_count
-        block_size = slots_per_material * _DEFINITION_SIZE
-        for block in range(material_count):
-            block_start = block * block_size
-            for slot in range(slots_per_material):
-                start = block_start + slot * _DEFINITION_SIZE
-                offset, compressed_size = struct.unpack_from("<II", table, start + 16)
-                if compressed_size == 0 and offset == 0:
-                    continue
-                raw_name = table[start : start + 16].split(b"\0", 1)[0]
-                name = raw_name.decode(_NAME_ENCODING, errors="replace")
-                names[block] = resource_stem(name)
-                break
-        return names
+        return cls.from_file(path).material_names
 
     def material_resources(self, material_index: int) -> dict[int, XPCResource]:
         """Return a material block's resources keyed by slot."""
@@ -141,15 +108,33 @@ class XPCArchive:
             if resource.material_index == material_index and resource.slot is not None
         }
 
+    def _read(self, offset: int, size: int, message: str) -> bytes:
+        if self._data is not None:
+            chunk = self._data[offset : offset + size]
+        else:
+            with open(self._path, "rb") as handle:
+                handle.seek(offset)
+                chunk = handle.read(size)
+        if len(chunk) < size:
+            raise XPCFormatError(message)
+        return chunk
+
+    def _payload(self, resource: XPCResource) -> bytes:
+        return self._read(
+            resource.offset,
+            resource.compressed_size,
+            f"resource {resource.name!r} lies outside the file",
+        )
+
     def _parse(self) -> None:
-        data = self._data
-        if len(data) < _HEADER_SIZE or data[:4] != _XPC_MAGIC:
+        header = self._read(0, _HEADER_SIZE, "not an XPC2 package")
+        if header[:4] != _XPC_MAGIC:
             raise XPCFormatError("not an XPC2 package")
 
-        resource_count = struct.unpack_from("<H", data, 8)[0]
-        material_count = struct.unpack_from("<H", data, 10)[0]
-        slots_per_material = struct.unpack_from("<H", data, 12)[0]
-        definition_offset = struct.unpack_from("<I", data, 32)[0]
+        resource_count = struct.unpack_from("<H", header, 8)[0]
+        material_count = struct.unpack_from("<H", header, 10)[0]
+        slots_per_material = struct.unpack_from("<H", header, 12)[0]
+        definition_offset = struct.unpack_from("<I", header, 32)[0]
         if definition_offset < _HEADER_SIZE:
             raise XPCFormatError("resource table lies outside the file")
 
@@ -159,18 +144,20 @@ class XPCArchive:
                     f"unexpected {slots_per_material} resource slots per material"
                 )
             block_size = slots_per_material * _DEFINITION_SIZE
-            definitions_end = definition_offset + material_count * block_size
-            if definitions_end > len(data):
-                raise XPCFormatError("material table lies outside the file")
+            table = self._read(
+                definition_offset,
+                material_count * block_size,
+                "material table lies outside the file",
+            )
             self.material_count = material_count
             self.slots_per_material = slots_per_material
             self.material_names = [""] * material_count
             for block in range(material_count):
-                block_start = definition_offset + block * block_size
+                block_start = block * block_size
                 for slot in range(slots_per_material):
                     start = block_start + slot * _DEFINITION_SIZE
                     resource = self._parse_definition(
-                        start, material_index=block, slot=slot
+                        table, start, material_index=block, slot=slot
                     )
                     if resource is None:
                         continue
@@ -185,33 +172,34 @@ class XPCArchive:
             return
 
         # Older/synthetic files with a flat 32-byte definition table.
-        definitions_end = definition_offset + resource_count * _DEFINITION_SIZE
-        if definitions_end > len(data):
-            raise XPCFormatError("resource table lies outside the file")
+        table = self._read(
+            definition_offset,
+            resource_count * _DEFINITION_SIZE,
+            "resource table lies outside the file",
+        )
         for i in range(resource_count):
-            start = definition_offset + i * _DEFINITION_SIZE
             resource = self._parse_definition(
-                start, material_index=None, slot=None
+                table, i * _DEFINITION_SIZE, material_index=None, slot=None
             )
             if resource is not None:
                 self.resources.append(resource)
 
     def _parse_definition(
         self,
+        table: bytes,
         start: int,
         *,
         material_index: int | None,
         slot: int | None,
     ) -> XPCResource | None:
-        data = self._data
-        raw_name = data[start : start + 16].split(b"\0", 1)[0]
+        raw_name = table[start : start + 16].split(b"\0", 1)[0]
         name = raw_name.decode(_NAME_ENCODING, errors="replace")
         offset, compressed_size, word_bits, comp_flag, flags = struct.unpack_from(
-            "<IIHHI", data, start + 16
+            "<IIHHI", table, start + 16
         )
         if compressed_size == 0 and offset == 0:
             return None
-        if offset + compressed_size > len(data):
+        if offset + compressed_size > self._size:
             raise XPCFormatError(f"resource {name!r} lies outside the file")
         return XPCResource(
             index=len(self.resources),
@@ -247,7 +235,7 @@ class XPCArchive:
 
     def read(self, target: XPCResource | int | str) -> bytes:
         resource = self.resolve(target)
-        payload = self._data[resource.offset : resource.offset + resource.compressed_size]
+        payload = self._payload(resource)
         if not resource.compressed:
             return payload
         try:
@@ -260,9 +248,14 @@ class XPCArchive:
     def read_prefix(self, target: XPCResource | int | str, length: int = 4) -> bytes:
         """Return the first ``length`` decompressed bytes of a resource."""
         resource = self.resolve(target)
-        payload = self._data[resource.offset : resource.offset + resource.compressed_size]
         if not resource.compressed:
-            return payload[:length]
+            take = min(length, resource.compressed_size)
+            return self._read(
+                resource.offset,
+                take,
+                f"resource {resource.name!r} lies outside the file",
+            )
+        payload = self._payload(resource)
         try:
             return zlib.decompressobj().decompress(payload, length)
         except zlib.error as exc:

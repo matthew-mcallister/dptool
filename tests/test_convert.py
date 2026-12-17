@@ -467,6 +467,25 @@ def test_parse_xpc_rejects_bad_file() -> None:
         XPCArchive.from_bytes(b"not an xpc" * 16)
 
 
+def test_xpc_archive_reads_file_backed_resources(tmp_path: Path) -> None:
+    dds = make_dds()
+    path = tmp_path / "T.XPC"
+    path.write_bytes(
+        make_xpc(
+            [
+                ("PACKED.DDS", dds, True),
+                ("RAW.BIN", b"12345", False),
+            ]
+        )
+    )
+    archive = XPCArchive.from_file(path)
+    assert archive.read_prefix(archive[0]) == b"DDS "
+    assert archive.read_prefix(archive[0], len(dds) + 10) == dds
+    assert archive.read(archive[0]) == dds
+    assert archive.read_prefix(archive[1]) == b"1234"
+    assert archive.read(archive[1]) == b"12345"
+
+
 def test_dds_conversion() -> None:
     dds = make_dds(3, 2)
     image = decode_dds(dds)
@@ -520,19 +539,37 @@ def test_convert_paths_model_with_sibling_textures(tmp_path: Path) -> None:
     assert [image["uri"] for image in gltf["images"]] == ["MAT.png", "MAT_N.png"]
 
 
-def test_convert_paths_max_threads(tmp_path: Path) -> None:
+def test_convert_paths_jobs(tmp_path: Path) -> None:
     source = tmp_path / "src"
     source.mkdir()
     (source / "A.XPC").write_bytes(make_xpc([("A.DDS", make_dds(), True)]))
     (source / "B.XPC").write_bytes(make_xpc([("B.DDS", make_dds(), True)]))
 
     out = tmp_path / "out"
-    written = convert_paths([source], out, max_threads=2)
+    written = convert_paths([source], out, jobs=2)
     assert {path.name for path in written} == {"A.png", "B.png"}
     assert (out / "A.png").is_file()
     assert (out / "B.png").is_file()
     with pytest.raises(ValueError):
-        convert_paths([source], tmp_path / "invalid", max_threads=0)
+        convert_paths([source], tmp_path / "invalid", jobs=0)
+
+
+def test_convert_paths_reports_files_as_written(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "A.XPC").write_bytes(make_xpc([("A.DDS", make_dds(), True)]))
+    (source / "B.DDS").write_bytes(make_dds())
+
+    out = tmp_path / "out"
+    seen: list[Path] = []
+
+    def on_file(path: Path) -> None:
+        assert path.is_file()
+        seen.append(path)
+
+    written = convert_paths([source], out, on_file=on_file, jobs=2)
+    assert sorted(seen) == sorted(written)
+    assert {path.name for path in seen} == {"A.png", "B.png"}
 
 
 def test_convert_paths_skips_non_dds_xpc_resources(tmp_path: Path) -> None:
@@ -546,7 +583,7 @@ def test_convert_paths_skips_non_dds_xpc_resources(tmp_path: Path) -> None:
         )
     )
     out = tmp_path / "out"
-    written = convert_paths([source], out, max_threads=2)
+    written = convert_paths([source], out, jobs=2)
     assert [path.name for path in written] == ["TEX.png"]
     assert (out / "TEX.png").is_file()
 
@@ -745,23 +782,23 @@ def test_cli_convert_flag_placement(
     second.write_bytes(make_xmd())
     out = tmp_path / "out"
 
-    argv = ["convert", str(first), str(second), "-q", "--max-threads", "2", str(out)]
+    argv = ["convert", str(first), str(second), "-q", "--jobs", "2", str(out)]
     assert main(argv) == 0
     assert capsys.readouterr().out == ""
     assert (out / "FIRST.gltf").is_file()
     assert (out / "SECOND.gltf").is_file()
 
 
-def test_cli_convert_max_threads(
+def test_cli_convert_jobs(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     xmd = tmp_path / "MODEL.XMD"
     xmd.write_bytes(make_xmd())
     out = tmp_path / "out"
-    assert main(["convert", str(xmd), str(out), "--max-threads", "2", "-q"]) == 0
+    assert main(["convert", str(xmd), str(out), "--jobs", "2", "-q"]) == 0
     assert (out / "MODEL.gltf").is_file()
     with pytest.raises(SystemExit):
-        main(["convert", str(xmd), str(out), "--max-threads", "0"])
+        main(["convert", str(xmd), str(out), "--jobs", "0"])
 
 
 def test_cli_convert_errors(

@@ -109,8 +109,8 @@ dptool convert model.XMD model.gltf
 * Directory inputs are searched recursively and the output mirrors the input
   tree. Unsupported files inside a directory are ignored.
 * PNG encoding uses the LastPNG Pillow plugin, and conversion work runs in a
-  process pool. Use `--max-threads N` to limit worker processes (default: CPU
-  core count).
+  process pool. Use `--jobs N` to limit worker processes (default: CPU core
+  count).
 
 The glTF geometry buffer is embedded in the `.gltf` file, so the model file is
 self-contained apart from any external PNG textures it references.
@@ -180,7 +180,7 @@ paths = convert_xpc_to_images(textures, "out/")   # writes PNG files
 | `decode_dds(data)` / `dds_to_png(data)` | Decode DDS bytes with Pillow and re-encode as PNG with LastPNG. |
 | `convert_xmd_to_gltf(...)` | Write a `.gltf` file from an `XMDModel`. Optionally takes `materials` (`MaterialSpec` list) and a `material_map` from XMD material IDs to glTF material indices. |
 | `convert_xpc_to_images(...)` | Write PNG files for every DDS resource in an `XPCArchive`. |
-| `convert_paths(inputs, output, *, max_threads=None)` | High-level file/directory conversion used by `dptool convert`. |
+| `convert_paths(inputs, output, *, on_file=None, jobs=None)` | High-level file/directory conversion used by `dptool convert`. |
 | `XMDFormatError`, `XPCFormatError`, `ConversionError` | Raised for malformed input or failed conversions. |
 
 Entries are validated while parsing: the name must be NUL-terminated, the

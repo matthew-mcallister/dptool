@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
     "numpy>=1.24",
-    "Pillow>=9.5.0",
+    "Pillow>=9.5.0,<14",
     "gltflib>=1.0",
     "lastpng>=0.6.0",
 ]

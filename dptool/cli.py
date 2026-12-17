@@ -153,7 +153,7 @@ def _build_parsers() -> tuple[
         help="output directory (or .gltf/.png destination for a single file)",
     )
     converting.add_argument(
-        "--max-threads",
+        "--jobs",
         type=_positive_int,
         default=os.cpu_count() or 1,
         metavar="N",
@@ -266,20 +266,24 @@ def _cmd_extract(args: argparse.Namespace) -> int:
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
+    root = Path(args.output)
+
+    def display(path: Path) -> str:
+        if root.is_file() and path.resolve() == root.resolve():
+            return str(path)
+        try:
+            return path.relative_to(root).as_posix()
+        except ValueError:
+            return str(path)
+
+    def report(path: Path) -> None:
+        if not args.quiet:
+            print(display(path), flush=True)
+
     written = convert_paths(
-        args.inputs, args.output, max_threads=args.max_threads
+        args.inputs, args.output, on_file=report, jobs=args.jobs
     )
     if not args.quiet:
-        root = Path(args.output)
-        for path in written:
-            if root.is_file() and path.resolve() == root.resolve():
-                display = str(path)
-            else:
-                try:
-                    display = path.relative_to(root).as_posix()
-                except ValueError:
-                    display = str(path)
-            print(display)
         noun = "file" if len(written) == 1 else "files"
         print(f"Converted {len(written)} {noun} to {args.output}")
     return 0

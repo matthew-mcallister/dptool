@@ -10,9 +10,7 @@ import base64
 import io
 import os
 import re
-import zlib
-from collections import deque
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
@@ -497,64 +495,34 @@ def _resource_output_stem(archive: XPCArchive, resource: XPCResource) -> str:
     return _sanitise_component(resource.stem or f"resource_{resource.index}")
 
 
-def _write_xpc_resource(
-    source: Path,
-    offset: int,
-    compressed_size: int,
-    compressed: bool,
-    name: str,
-    target: Path,
+def _convert_xpc_resource(
+    source: Path, resource: XPCResource, target: Path
 ) -> Path:
     try:
-        with open(source, "rb") as handle:
-            handle.seek(offset)
-            payload = handle.read(compressed_size)
-        if len(payload) != compressed_size:
-            raise XPCFormatError(
-                f"{source}: truncated data for resource {name!r}"
-            )
-        if compressed:
-            try:
-                payload = zlib.decompress(payload)
-            except zlib.error as exc:
-                raise XPCFormatError(
-                    f"cannot decompress resource {name!r}: {exc}"
-                ) from exc
-        target.write_bytes(dds_to_png(payload))
+        payload = XPCArchive.from_file(source).read(resource)
     except XPCFormatError as exc:
-        raise ConversionError(str(exc)) from exc
+        raise ConversionError(f"{source}: {exc}") from exc
+    target.write_bytes(dds_to_png(payload))
     return target
 
 
-def _write_xpc_resources(
+def _plan_xpc_resources(
     archive: XPCArchive,
     resources: Sequence[XPCResource],
     out_dir: Path,
     used_names: set[str],
     *,
-    source_path: Path | None = None,
     by_slot: dict[tuple[int, int], Path] | None = None,
     by_stem: dict[str, Path] | None = None,
-    submit: Callable[..., None] | None = None,
-) -> list[Path]:
-    written: list[Path] = []
+) -> list[tuple[XPCResource, Path]]:
+    jobs: list[tuple[XPCResource, Path]] = []
     for resource in resources:
-        if submit is None:
-            try:
-                payload = archive.read(resource)
-            except XPCFormatError as exc:
-                raise ConversionError(str(exc)) from exc
-            if payload[:4] != _DDS_MAGIC:
-                continue
-        else:
-            if source_path is None:
-                raise ConversionError("XPC source path is required for worker jobs")
-            try:
-                prefix = archive.read_prefix(resource, 4)
-            except XPCFormatError as exc:
-                raise ConversionError(str(exc)) from exc
-            if prefix != _DDS_MAGIC:
-                continue
+        try:
+            prefix = archive.read_prefix(resource, len(_DDS_MAGIC))
+        except XPCFormatError as exc:
+            raise ConversionError(str(exc)) from exc
+        if prefix != _DDS_MAGIC:
+            continue
         stem = _resource_output_stem(archive, resource)
         filename = f"{stem}.png"
         counter = 2
@@ -565,19 +533,7 @@ def _write_xpc_resources(
 
         target = out_dir / filename
         target.parent.mkdir(parents=True, exist_ok=True)
-        if submit is None:
-            target.write_bytes(dds_to_png(payload))
-        else:
-            submit(
-                _write_xpc_resource,
-                source_path,
-                resource.offset,
-                resource.compressed_size,
-                resource.compressed,
-                resource.name,
-                target,
-            )
-        written.append(target)
+        jobs.append((resource, target))
         if (
             by_slot is not None
             and resource.material_index is not None
@@ -586,6 +542,33 @@ def _write_xpc_resources(
             by_slot[(resource.material_index, resource.slot)] = target
         if by_stem is not None:
             by_stem.setdefault(resource.stem, target)
+    return jobs
+
+
+def _write_xpc_resources(
+    archive: XPCArchive,
+    resources: Sequence[XPCResource],
+    out_dir: Path,
+    used_names: set[str],
+    *,
+    by_slot: dict[tuple[int, int], Path] | None = None,
+    by_stem: dict[str, Path] | None = None,
+) -> list[Path]:
+    written: list[Path] = []
+    for resource, target in _plan_xpc_resources(
+        archive,
+        resources,
+        out_dir,
+        used_names,
+        by_slot=by_slot,
+        by_stem=by_stem,
+    ):
+        try:
+            payload = archive.read(resource)
+        except XPCFormatError as exc:
+            raise ConversionError(str(exc)) from exc
+        target.write_bytes(dds_to_png(payload))
+        written.append(target)
     return written
 
 
@@ -669,9 +652,8 @@ class _Converter:
     def __init__(
         self,
         output_root: Path,
+        submit: Callable[..., None],
         xpc_paths: Sequence[Path] = (),
-        *,
-        submit: Callable[..., None] | None = None,
     ) -> None:
         self.output_root = output_root
         self._submit = submit
@@ -680,6 +662,7 @@ class _Converter:
         self._xpc_meta: dict[Path, _XPCMetadata] = {}
         self._material_name_index: dict[str, list[Path]] = {}
         self._xpc_state: dict[tuple[Path, Path], _XPCState] = {}
+        self._xpc_archives: dict[Path, XPCArchive] = {}
         self._used_names: dict[Path, set[str]] = {}
         self._source_out_dirs: dict[Path, Path] = {}
         self._dir_files: dict[Path, list[Path]] = {}
@@ -731,6 +714,14 @@ class _Converter:
             self._xpc_state[key] = state
         return state
 
+    def _archive_for(self, xpc_path: Path) -> XPCArchive:
+        key = xpc_path.resolve()
+        archive = self._xpc_archives.get(key)
+        if archive is None:
+            archive = XPCArchive.from_file(key)
+            self._xpc_archives[key] = archive
+        return archive
+
     def _ensure_xpc(
         self, xpc_path: Path, out_dir: Path, blocks: set[int] | None
     ) -> _XPCState:
@@ -739,8 +730,10 @@ class _Converter:
             return state
         if blocks is not None and blocks <= state.blocks:
             return state
-        archive = XPCArchive.from_file(xpc_path)
-        if archive.material_count and archive.slots_per_material:
+
+        archive = self._archive_for(xpc_path)
+        partial = bool(archive.material_count and archive.slots_per_material)
+        if partial:
             if blocks is None:
                 todo = set(range(archive.material_count))
             else:
@@ -754,32 +747,25 @@ class _Converter:
                 for resource in archive.resources
                 if resource.material_index in todo
             ]
-            written = _write_xpc_resources(
-                archive,
-                resources,
-                out_dir,
-                self._used_names_for(out_dir),
-                source_path=xpc_path,
-                by_slot=state.by_slot,
-                by_stem=state.by_stem,
-                submit=self._submit,
-            )
+        else:
+            resources = archive.resources
+
+        jobs = _plan_xpc_resources(
+            archive,
+            resources,
+            out_dir,
+            self._used_names_for(out_dir),
+            by_slot=state.by_slot,
+            by_stem=state.by_stem,
+        )
+        if partial:
             state.blocks |= todo
         else:
-            written = _write_xpc_resources(
-                archive,
-                archive.resources,
-                out_dir,
-                self._used_names_for(out_dir),
-                source_path=xpc_path,
-                by_slot=state.by_slot,
-                by_stem=state.by_stem,
-                submit=self._submit,
-            )
             state.flat_done = True
-        for path in written:
-            state.written.append(path)
-            self._record(path)
+        for resource, target in jobs:
+            self._submit(_convert_xpc_resource, xpc_path, resource, target)
+            state.written.append(target)
+            self._record(target)
         return state
 
     def _files_in(self, directory: Path) -> list[Path]:
@@ -928,25 +914,21 @@ class _Converter:
                     textures[stem] = _relative_uri(path, target.parent)
 
         target.parent.mkdir(parents=True, exist_ok=True)
-        options = {
-            "textures": textures or None,
-            "materials": material_specs,
-            "material_map": material_map,
-        }
-        if self._submit is None:
-            convert_xmd_to_gltf(model, target, **options)
-        else:
-            self._submit(convert_xmd_to_gltf, source, target, **options)
+        self._submit(
+            convert_xmd_to_gltf,
+            source,
+            target,
+            textures=textures or None,
+            materials=material_specs,
+            material_map=material_map,
+        )
         self._record(target)
         return target
 
     def convert_dds(self, source: Path, out_dir: Path, destination: Path | None = None) -> Path:
         target = destination or (out_dir / f"{_sanitise_component(source.stem)}.png")
         target.parent.mkdir(parents=True, exist_ok=True)
-        if self._submit is None:
-            convert_dds_to_png(source, target)
-        else:
-            self._submit(convert_dds_to_png, source, target)
+        self._submit(convert_dds_to_png, source, target)
         self._record(target)
         return target
 
@@ -962,24 +944,51 @@ class _Converter:
         raise ConversionError(f"{source}: unsupported file format")
 
 
-def _default_max_threads() -> int:
-    return os.cpu_count() or 1
-
-
 class _TaskPool:
-    def __init__(self, executor: ProcessPoolExecutor, max_pending: int) -> None:
+    def __init__(
+        self,
+        executor: ProcessPoolExecutor,
+        max_pending: int,
+        on_done: Callable[[Path], None] | None = None,
+    ) -> None:
         self._executor = executor
         self._max_pending = max_pending
-        self._pending: deque[Future] = deque()
+        self._on_done = on_done
+        self._pending: set[Future] = set()
 
-    def submit(self, fn: Callable[..., object], *args: object, **kwargs: object) -> None:
-        if len(self._pending) >= self._max_pending:
-            self._pending.popleft().result()
-        self._pending.append(self._executor.submit(fn, *args, **kwargs))
+    def submit(
+        self, fn: Callable[..., Path], *args: object, **kwargs: object
+    ) -> None:
+        self._collect_done()
+        while len(self._pending) >= self._max_pending:
+            self._wait_one()
+        self._pending.add(self._executor.submit(fn, *args, **kwargs))
+
+    def _finish(self, future: Future) -> None:
+        self._pending.discard(future)
+        path = future.result()
+        if self._on_done is not None:
+            self._on_done(path)
+
+    def _collect_done(self) -> None:
+        for future in [future for future in self._pending if future.done()]:
+            self._finish(future)
+
+    def _wait_one(self) -> None:
+        done, _ = wait(self._pending, return_when=FIRST_COMPLETED)
+        for future in done:
+            self._finish(future)
 
     def wait(self) -> None:
         while self._pending:
-            self._pending.popleft().result()
+            self._collect_done()
+            if self._pending:
+                self._wait_one()
+
+    def cancel(self) -> None:
+        for future in self._pending:
+            future.cancel()
+        self._pending.clear()
 
 
 def convert_paths(
@@ -987,19 +996,20 @@ def convert_paths(
     output: str | os.PathLike[str],
     *,
     on_file: Callable[[Path], None] | None = None,
-    max_threads: int | None = None,
+    jobs: int | None = None,
 ) -> list[Path]:
     """Convert files or directories into ``output``.
 
     Directories are processed recursively.  Models become ``.gltf`` files and
     textures become PNG files; the output tree mirrors the input tree.
+    ``on_file`` is called with each output path as it is written.
     """
-    if max_threads is None:
-        workers = _default_max_threads()
-    elif max_threads < 1:
-        raise ValueError("max_threads must be at least 1")
+    if jobs is None:
+        workers = os.cpu_count() or 1
+    elif jobs < 1:
+        raise ValueError("jobs must be at least 1")
     else:
-        workers = max_threads
+        workers = jobs
 
     input_paths = [Path(item) for item in inputs]
     output_path = Path(output)
@@ -1041,36 +1051,47 @@ def convert_paths(
         for source, _relative_parent in expanded_files
         if source.suffix.lower() == ".xpc" or _detect_kind(source) == "xpc"
     ]
-    with ProcessPoolExecutor(max_workers=workers) as executor:
-        pool = _TaskPool(executor, max(4, workers * 2))
-        converter = _Converter(output_path, xpc_paths=xpc_paths, submit=pool.submit)
+    reported: set[Path] = set()
 
-        if single_file_output is not None:
-            single_file_output.parent.mkdir(parents=True, exist_ok=True)
-            if expanded_files:
-                converter.register_source_output(
-                    expanded_files[0][0], single_file_output.parent
-                )
-        else:
-            output_path.mkdir(parents=True, exist_ok=True)
-            for source, relative_parent in expanded_files:
-                converter.register_source_output(source, output_path / relative_parent)
-
-        for source, relative_parent in expanded_files:
-            destination = (
-                single_file_output
-                if single_file_output is not None and len(expanded_files) == 1
-                else None
-            )
-            if destination is not None:
-                converter.convert_file(source, destination.parent, destination=destination)
-            else:
-                out_dir = output_path / relative_parent
-                converter.convert_file(source, out_dir, destination=None)
-
-        pool.wait()
-
-    if on_file is not None:
-        for path in converter.written:
+    def report(path: Path) -> None:
+        if on_file is not None and path not in reported:
+            reported.add(path)
             on_file(path)
+
+    with ProcessPoolExecutor(max_workers=workers) as executor:
+        pool = _TaskPool(executor, max(4, workers * 2), on_done=report)
+        converter = _Converter(output_path, pool.submit, xpc_paths=xpc_paths)
+        try:
+            if single_file_output is not None:
+                single_file_output.parent.mkdir(parents=True, exist_ok=True)
+                if expanded_files:
+                    converter.register_source_output(
+                        expanded_files[0][0], single_file_output.parent
+                    )
+            else:
+                output_path.mkdir(parents=True, exist_ok=True)
+                for source, relative_parent in expanded_files:
+                    converter.register_source_output(
+                        source, output_path / relative_parent
+                    )
+
+            for source, relative_parent in expanded_files:
+                destination = (
+                    single_file_output
+                    if single_file_output is not None and len(expanded_files) == 1
+                    else None
+                )
+                if destination is not None:
+                    converter.convert_file(
+                        source, destination.parent, destination=destination
+                    )
+                else:
+                    out_dir = output_path / relative_parent
+                    converter.convert_file(source, out_dir, destination=None)
+
+            pool.wait()
+        except BaseException:
+            pool.cancel()
+            raise
+
     return converter.written
