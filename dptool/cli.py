@@ -147,10 +147,27 @@ def _build_parser() -> argparse.ArgumentParser:
         help="output directory (or .gltf/.png destination for a single file)",
     )
     converting.add_argument(
+        "--max-threads",
+        type=_positive_int,
+        default=os.cpu_count() or 1,
+        metavar="N",
+        help="worker processes for conversion (default: CPU core count)",
+    )
+    converting.add_argument(
         "-q", "--quiet", action="store_true",
         help="do not print the converted files",
     )
     return parser
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
 
 
 def _human_size(size: int) -> str:
@@ -243,7 +260,9 @@ def _cmd_extract(args: argparse.Namespace) -> int:
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
-    written = convert_paths(args.inputs, args.output)
+    written = convert_paths(
+        args.inputs, args.output, max_threads=args.max_threads
+    )
     if not args.quiet:
         root = Path(args.output)
         for path in written:
@@ -260,32 +279,41 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     return 0
 
 
-#: Options accepted by position-sensitive commands; all are toggles, so they
-#: can be hoisted ahead of the positionals.
+#: Bare flags accepted by position-sensitive commands that can be hoisted
+#: ahead of the positionals.
 _HOISTED_OPTIONS = frozenset({"-q", "--quiet", "-h", "--help"})
 
 
 def _hoist_options(argv: Sequence[str]) -> list[str]:
-    """Move position-sensitive options in front of the positionals.
+    """Move options in front of positionals before argparse sees them.
 
-    argparse cannot match options sandwiched between a ``nargs="*"``
-    positional and the positional that follows it, so
-    ``extract a.001 file -q out`` would fail.  The hoisted options are all
-    bare flags, which makes hoisting them ahead of the positionals safe.
+    argparse cannot match options sandwiched between a ``nargs="*"`` or
+    ``nargs="+"`` positional and the positional that follows it, so
+    ``extract a.001 file -q out`` would fail.  Hoisting known flags and the
+    ``--max-threads`` option ahead of the positionals keeps those forms
+    working.
     """
     options: list[str] = []
     rest: list[str] = []
     literal = False
-    for token in argv:
+    index = 0
+    while index < len(argv):
+        token = argv[index]
         if literal:
             rest.append(token)
         elif token == "--":
             literal = True
             rest.append(token)
-        elif token in _HOISTED_OPTIONS:
+        elif token in _HOISTED_OPTIONS or token.startswith("--max-threads="):
             options.append(token)
+        elif token == "--max-threads":
+            options.append(token)
+            if index + 1 < len(argv):
+                index += 1
+                options.append(argv[index])
         else:
             rest.append(token)
+        index += 1
     return options + rest
 
 

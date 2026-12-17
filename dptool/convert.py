@@ -6,26 +6,28 @@ Models (``XMD``/``XZP1``) become ``.gltf`` files, and texture packages
 
 from __future__ import annotations
 
+import base64
 import io
 import os
 import re
+import zlib
+from collections import deque
+from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
+import LastPNGImagePlugin  # noqa: F401  (registers the LASTPNG save format)
 import numpy as np
 from PIL import Image
 
 from gltflib import (
-    GLTF,
     GLTFModel,
     Accessor,
     Asset,
     Attributes,
-    Base64Resource,
     Buffer,
     BufferView,
-    ExternalResource,
     Image as GLTFImage,
     Material,
     Mesh,
@@ -56,6 +58,10 @@ __all__ = [
 _DDS_MAGIC = b"DDS "
 _XMD_MAGICS = (b"XMD2", b"XMD3", b"XZP1")
 _XPC_MAGIC = b"XPC2"
+
+# LastPNG level 2 is much faster than zlib compression while producing
+# smaller PNGs than Pillow's default level 6.
+_PNG_LEVEL = 2
 
 _COMPONENT_FLOAT = 5126
 _COMPONENT_UNSIGNED_BYTE = 5121
@@ -93,7 +99,7 @@ def dds_to_png(data: bytes) -> bytes:
     """Convert DDS bytes to PNG bytes."""
     image = decode_dds(data)
     out = io.BytesIO()
-    image.save(out, format="PNG")
+    image.save(out, format="LASTPNG", level=_PNG_LEVEL)
     return out.getvalue()
 
 
@@ -433,14 +439,14 @@ def convert_xmd_to_gltf(
 
     buffer_bytes = bytes(builder.buffer)
     buffers: list[Buffer] | None = None
-    resources = []
     if buffer_bytes:
-        resource = Base64Resource(buffer_bytes)
-        buffers = [Buffer(uri=resource.uri, byteLength=len(buffer_bytes))]
-        resources.append(resource)
-    for image in images:
-        if image.uri:
-            resources.append(ExternalResource(image.uri))
+        encoded = base64.b64encode(buffer_bytes).decode("ascii")
+        buffers = [
+            Buffer(
+                uri=f"data:application/octet-stream;base64,{encoded}",
+                byteLength=len(buffer_bytes),
+            )
+        ]
 
     gltf_model = GLTFModel(
         asset=Asset(version="2.0", generator=generator),
@@ -459,8 +465,7 @@ def convert_xmd_to_gltf(
 
     target = Path(destination)
     target.parent.mkdir(parents=True, exist_ok=True)
-    gltf = GLTF(model=gltf_model, resources=resources)
-    gltf.export_gltf(str(target))
+    target.write_text(gltf_model.to_json(), encoding="utf-8")
     return target
 
 
@@ -492,23 +497,64 @@ def _resource_output_stem(archive: XPCArchive, resource: XPCResource) -> str:
     return _sanitise_component(resource.stem or f"resource_{resource.index}")
 
 
+def _write_xpc_resource(
+    source: Path,
+    offset: int,
+    compressed_size: int,
+    compressed: bool,
+    name: str,
+    target: Path,
+) -> Path:
+    try:
+        with open(source, "rb") as handle:
+            handle.seek(offset)
+            payload = handle.read(compressed_size)
+        if len(payload) != compressed_size:
+            raise XPCFormatError(
+                f"{source}: truncated data for resource {name!r}"
+            )
+        if compressed:
+            try:
+                payload = zlib.decompress(payload)
+            except zlib.error as exc:
+                raise XPCFormatError(
+                    f"cannot decompress resource {name!r}: {exc}"
+                ) from exc
+        target.write_bytes(dds_to_png(payload))
+    except XPCFormatError as exc:
+        raise ConversionError(str(exc)) from exc
+    return target
+
+
 def _write_xpc_resources(
     archive: XPCArchive,
     resources: Sequence[XPCResource],
     out_dir: Path,
     used_names: set[str],
     *,
+    source_path: Path | None = None,
     by_slot: dict[tuple[int, int], Path] | None = None,
     by_stem: dict[str, Path] | None = None,
+    submit: Callable[..., None] | None = None,
 ) -> list[Path]:
     written: list[Path] = []
     for resource in resources:
-        try:
-            payload = archive.read(resource)
-        except XPCFormatError as exc:
-            raise ConversionError(str(exc)) from exc
-        if payload[:4] != _DDS_MAGIC:
-            continue
+        if submit is None:
+            try:
+                payload = archive.read(resource)
+            except XPCFormatError as exc:
+                raise ConversionError(str(exc)) from exc
+            if payload[:4] != _DDS_MAGIC:
+                continue
+        else:
+            if source_path is None:
+                raise ConversionError("XPC source path is required for worker jobs")
+            try:
+                prefix = archive.read_prefix(resource, 4)
+            except XPCFormatError as exc:
+                raise ConversionError(str(exc)) from exc
+            if prefix != _DDS_MAGIC:
+                continue
         stem = _resource_output_stem(archive, resource)
         filename = f"{stem}.png"
         counter = 2
@@ -519,7 +565,18 @@ def _write_xpc_resources(
 
         target = out_dir / filename
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(dds_to_png(payload))
+        if submit is None:
+            target.write_bytes(dds_to_png(payload))
+        else:
+            submit(
+                _write_xpc_resource,
+                source_path,
+                resource.offset,
+                resource.compressed_size,
+                resource.compressed,
+                resource.name,
+                target,
+            )
         written.append(target)
         if (
             by_slot is not None
@@ -558,18 +615,6 @@ def convert_xpc_to_images(
 
 
 # -- high-level conversion ------------------------------------------------
-
-
-def _find_sibling_xpc(source: Path) -> Path | None:
-    stem = source.stem.upper()
-    try:
-        entries = list(source.parent.iterdir())
-    except OSError:
-        return None
-    for entry in entries:
-        if entry.is_file() and entry.suffix.lower() == ".xpc" and entry.stem.upper() == stem:
-            return entry
-    return None
 
 
 def _detect_kind(path: Path, data: bytes | None = None) -> str | None:
@@ -621,8 +666,15 @@ def _relative_uri(path: Path, base_dir: Path) -> str:
 
 
 class _Converter:
-    def __init__(self, output_root: Path, xpc_paths: Sequence[Path] = ()) -> None:
+    def __init__(
+        self,
+        output_root: Path,
+        xpc_paths: Sequence[Path] = (),
+        *,
+        submit: Callable[..., None] | None = None,
+    ) -> None:
         self.output_root = output_root
+        self._submit = submit
         self.written: list[Path] = []
         self._seen: set[Path] = set()
         self._xpc_meta: dict[Path, _XPCMetadata] = {}
@@ -630,6 +682,7 @@ class _Converter:
         self._xpc_state: dict[tuple[Path, Path], _XPCState] = {}
         self._used_names: dict[Path, set[str]] = {}
         self._source_out_dirs: dict[Path, Path] = {}
+        self._dir_files: dict[Path, list[Path]] = {}
         for path in xpc_paths:
             self._index_xpc(path)
 
@@ -706,8 +759,10 @@ class _Converter:
                 resources,
                 out_dir,
                 self._used_names_for(out_dir),
+                source_path=xpc_path,
                 by_slot=state.by_slot,
                 by_stem=state.by_stem,
+                submit=self._submit,
             )
             state.blocks |= todo
         else:
@@ -716,8 +771,10 @@ class _Converter:
                 archive.resources,
                 out_dir,
                 self._used_names_for(out_dir),
+                source_path=xpc_path,
                 by_slot=state.by_slot,
                 by_stem=state.by_stem,
+                submit=self._submit,
             )
             state.flat_done = True
         for path in written:
@@ -725,24 +782,33 @@ class _Converter:
             self._record(path)
         return state
 
+    def _files_in(self, directory: Path) -> list[Path]:
+        files = self._dir_files.get(directory)
+        if files is None:
+            try:
+                with os.scandir(directory) as entries:
+                    files = [Path(entry.path) for entry in entries if entry.is_file()]
+            except OSError:
+                files = []
+            self._dir_files[directory] = files
+        return files
+
     def _select_xpc(self, source: Path, model: XMDModel) -> Path | None:
-        sibling = _find_sibling_xpc(source)
-        if sibling is not None:
-            resolved = sibling.resolve()
-            self._index_xpc(resolved)
-            return resolved
+        stem = source.stem.upper()
+        entries = self._files_in(source.parent)
+        for entry in entries:
+            if entry.suffix.lower() == ".xpc" and entry.stem.upper() == stem:
+                resolved = entry.resolve()
+                self._index_xpc(resolved)
+                return resolved
 
         names = {name.upper() for name in model.material_names if name}
         if not names:
             return None
 
         candidates: set[Path] = set()
-        try:
-            entries = list(source.parent.iterdir())
-        except OSError:
-            entries = []
         for entry in entries:
-            if entry.is_file() and entry.suffix.lower() == ".xpc":
+            if entry.suffix.lower() == ".xpc":
                 resolved = entry.resolve()
                 if self._index_xpc(resolved) is not None:
                     candidates.add(resolved)
@@ -861,25 +927,31 @@ class _Converter:
                 for stem, path in state.by_stem.items():
                     textures[stem] = _relative_uri(path, target.parent)
 
-        convert_xmd_to_gltf(
-            model,
-            target,
-            textures=textures or None,
-            materials=material_specs,
-            material_map=material_map,
-        )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        options = {
+            "textures": textures or None,
+            "materials": material_specs,
+            "material_map": material_map,
+        }
+        if self._submit is None:
+            convert_xmd_to_gltf(model, target, **options)
+        else:
+            self._submit(convert_xmd_to_gltf, source, target, **options)
         self._record(target)
         return target
 
     def convert_dds(self, source: Path, out_dir: Path, destination: Path | None = None) -> Path:
         target = destination or (out_dir / f"{_sanitise_component(source.stem)}.png")
-        convert_dds_to_png(source, target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if self._submit is None:
+            convert_dds_to_png(source, target)
+        else:
+            self._submit(convert_dds_to_png, source, target)
         self._record(target)
         return target
 
     def convert_file(self, source: Path, out_dir: Path, *, destination: Path | None = None) -> Path:
-        data = source.read_bytes()
-        kind = _detect_kind(source, data)
+        kind = _detect_kind(source)
         if kind == "xmd":
             return self.convert_xmd(source, out_dir, destination)
         if kind == "xpc":
@@ -890,17 +962,45 @@ class _Converter:
         raise ConversionError(f"{source}: unsupported file format")
 
 
+def _default_max_threads() -> int:
+    return os.cpu_count() or 1
+
+
+class _TaskPool:
+    def __init__(self, executor: ProcessPoolExecutor, max_pending: int) -> None:
+        self._executor = executor
+        self._max_pending = max_pending
+        self._pending: deque[Future] = deque()
+
+    def submit(self, fn: Callable[..., object], *args: object, **kwargs: object) -> None:
+        if len(self._pending) >= self._max_pending:
+            self._pending.popleft().result()
+        self._pending.append(self._executor.submit(fn, *args, **kwargs))
+
+    def wait(self) -> None:
+        while self._pending:
+            self._pending.popleft().result()
+
+
 def convert_paths(
     inputs: Sequence[str | os.PathLike[str]],
     output: str | os.PathLike[str],
     *,
     on_file: Callable[[Path], None] | None = None,
+    max_threads: int | None = None,
 ) -> list[Path]:
     """Convert files or directories into ``output``.
 
     Directories are processed recursively.  Models become ``.gltf`` files and
     textures become PNG files; the output tree mirrors the input tree.
     """
+    if max_threads is None:
+        workers = _default_max_threads()
+    elif max_threads < 1:
+        raise ValueError("max_threads must be at least 1")
+    else:
+        workers = max_threads
+
     input_paths = [Path(item) for item in inputs]
     output_path = Path(output)
 
@@ -941,30 +1041,34 @@ def convert_paths(
         for source, _relative_parent in expanded_files
         if source.suffix.lower() == ".xpc" or _detect_kind(source) == "xpc"
     ]
-    converter = _Converter(output_path, xpc_paths=xpc_paths)
+    with ProcessPoolExecutor(max_workers=workers) as executor:
+        pool = _TaskPool(executor, max(4, workers * 2))
+        converter = _Converter(output_path, xpc_paths=xpc_paths, submit=pool.submit)
 
-    if single_file_output is not None:
-        single_file_output.parent.mkdir(parents=True, exist_ok=True)
-        if expanded_files:
-            converter.register_source_output(
-                expanded_files[0][0], single_file_output.parent
-            )
-    else:
-        output_path.mkdir(parents=True, exist_ok=True)
-        for source, relative_parent in expanded_files:
-            converter.register_source_output(source, output_path / relative_parent)
-
-    for source, relative_parent in expanded_files:
-        destination = (
-            single_file_output
-            if single_file_output is not None and len(expanded_files) == 1
-            else None
-        )
-        if destination is not None:
-            converter.convert_file(source, destination.parent, destination=destination)
+        if single_file_output is not None:
+            single_file_output.parent.mkdir(parents=True, exist_ok=True)
+            if expanded_files:
+                converter.register_source_output(
+                    expanded_files[0][0], single_file_output.parent
+                )
         else:
-            out_dir = output_path / relative_parent
-            converter.convert_file(source, out_dir, destination=None)
+            output_path.mkdir(parents=True, exist_ok=True)
+            for source, relative_parent in expanded_files:
+                converter.register_source_output(source, output_path / relative_parent)
+
+        for source, relative_parent in expanded_files:
+            destination = (
+                single_file_output
+                if single_file_output is not None and len(expanded_files) == 1
+                else None
+            )
+            if destination is not None:
+                converter.convert_file(source, destination.parent, destination=destination)
+            else:
+                out_dir = output_path / relative_parent
+                converter.convert_file(source, out_dir, destination=None)
+
+        pool.wait()
 
     if on_file is not None:
         for path in converter.written:

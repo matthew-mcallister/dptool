@@ -591,30 +591,51 @@ def _decode_shape(model: XMDModel, shape: XMDShape) -> MeshData:
 
 
 def _triangulate_strips(indices: np.ndarray, vertex_count: int) -> np.ndarray:
-    triangles: list[tuple[int, int, int]] = []
-    strip: list[int] = []
-
-    def flush() -> None:
-        length = len(strip)
-        for i in range(length - 2):
-            a, b, c = strip[i], strip[i + 1], strip[i + 2]
-            if i & 1:
-                a, b = b, a
-            if a == b or b == c or a == c:
-                continue
-            if a >= vertex_count or b >= vertex_count or c >= vertex_count:
-                continue
-            triangles.append((a, b, c))
-        strip.clear()
-
-    for value in indices:
-        index = int(value)
-        if index == _STRIP_ENDER:
-            flush()
-        else:
-            strip.append(index)
-    flush()
-
-    if not triangles:
+    values = np.asarray(indices)
+    length = values.size
+    if length < 3:
         return np.zeros((0, 3), dtype=np.uint32)
-    return np.asarray(triangles, dtype=np.uint32)
+
+    ends = np.flatnonzero(values == _STRIP_ENDER)
+    if ends.size:
+        starts = np.concatenate(([0], ends + 1))
+        stops = np.concatenate((ends, [length]))
+        lengths = stops - starts
+        keep = lengths >= 3
+        starts = starts[keep]
+        lengths = lengths[keep]
+    else:
+        starts = np.array([0], dtype=np.intp)
+        lengths = np.array([length], dtype=np.intp)
+    if lengths.size == 0:
+        return np.zeros((0, 3), dtype=np.uint32)
+
+    triangle_counts = lengths - 2
+    total = int(triangle_counts.sum())
+    offsets = np.cumsum(triangle_counts) - triangle_counts
+    local = np.arange(total, dtype=np.intp) - np.repeat(offsets, triangle_counts)
+    base = np.repeat(starts, triangle_counts) + local
+
+    a = values[base].astype(np.int64)
+    b = values[base + 1].astype(np.int64)
+    c = values[base + 2].astype(np.int64)
+
+    odd = (local & 1).astype(bool)
+    if odd.any():
+        swapped = a[odd].copy()
+        a[odd] = b[odd]
+        b[odd] = swapped
+
+    valid = (
+        (a != b)
+        & (b != c)
+        & (a != c)
+        & (a < vertex_count)
+        & (b < vertex_count)
+        & (c < vertex_count)
+    )
+    if not valid.all():
+        a = a[valid]
+        b = b[valid]
+        c = c[valid]
+    return np.stack((a, b, c), axis=1).astype(np.uint32)

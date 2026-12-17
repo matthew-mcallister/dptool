@@ -108,6 +108,9 @@ dptool convert model.XMD model.gltf
   are written at its own output path and referenced with a relative URI.
 * Directory inputs are searched recursively and the output mirrors the input
   tree. Unsupported files inside a directory are ignored.
+* PNG encoding uses the LastPNG Pillow plugin, and conversion work runs in a
+  process pool. Use `--max-threads N` to limit worker processes (default: CPU
+  core count).
 
 The glTF geometry buffer is embedded in the `.gltf` file, so the model file is
 self-contained apart from any external PNG textures it references.
@@ -174,10 +177,10 @@ paths = convert_xpc_to_images(textures, "out/")   # writes PNG files
 | `XMDShape` | Shape name, XPC material ID (`material_index`), palette index and buffer ranges. |
 | `XMDModel.material_index_for_id(id)` | Resolve an XPC material ID to an index in `material_names`. |
 | `XPCArchive(path)` / `parse_xpc(data)` | Parse an `XPC2` package; iterate `.resources` and `.read(resource)` for the decompressed bytes. Also exposes `material_count`, `slots_per_material`, `material_names` and `.material_resources(index)`; each resource records its `material_index` and `slot`. `XPCArchive.read_material_names(path)` reads only the material table. |
-| `decode_dds(data)` / `dds_to_png(data)` | Decode DDS bytes with Pillow and re-encode as PNG. |
+| `decode_dds(data)` / `dds_to_png(data)` | Decode DDS bytes with Pillow and re-encode as PNG with LastPNG. |
 | `convert_xmd_to_gltf(...)` | Write a `.gltf` file from an `XMDModel`. Optionally takes `materials` (`MaterialSpec` list) and a `material_map` from XMD material IDs to glTF material indices. |
 | `convert_xpc_to_images(...)` | Write PNG files for every DDS resource in an `XPCArchive`. |
-| `convert_paths(inputs, output)` | High-level file/directory conversion used by `dptool convert`. |
+| `convert_paths(inputs, output, *, max_threads=None)` | High-level file/directory conversion used by `dptool convert`. |
 | `XMDFormatError`, `XPCFormatError`, `ConversionError` | Raised for malformed input or failed conversions. |
 
 Entries are validated while parsing: the name must be NUL-terminated, the

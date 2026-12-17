@@ -475,6 +475,7 @@ def test_dds_conversion() -> None:
     decoded = Image.open(io.BytesIO(png))
     assert decoded.format == "PNG"
     assert decoded.size == (3, 2)
+    assert decoded.convert("RGBA").tobytes() == image.convert("RGBA").tobytes()
     with pytest.raises(ConversionError):
         decode_dds(b"not dds")
 
@@ -517,6 +518,37 @@ def test_convert_paths_model_with_sibling_textures(tmp_path: Path) -> None:
     assert names == ["MAT.png", "MAT_N.png", "MAT_S.png", "MODEL.gltf"]
     gltf = json.loads((out / "MODEL.gltf").read_text())
     assert [image["uri"] for image in gltf["images"]] == ["MAT.png", "MAT_N.png"]
+
+
+def test_convert_paths_max_threads(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "A.XPC").write_bytes(make_xpc([("A.DDS", make_dds(), True)]))
+    (source / "B.XPC").write_bytes(make_xpc([("B.DDS", make_dds(), True)]))
+
+    out = tmp_path / "out"
+    written = convert_paths([source], out, max_threads=2)
+    assert {path.name for path in written} == {"A.png", "B.png"}
+    assert (out / "A.png").is_file()
+    assert (out / "B.png").is_file()
+    with pytest.raises(ValueError):
+        convert_paths([source], tmp_path / "invalid", max_threads=0)
+
+
+def test_convert_paths_skips_non_dds_xpc_resources(tmp_path: Path) -> None:
+    source = tmp_path / "T.XPC"
+    source.write_bytes(
+        make_xpc(
+            [
+                ("TEX.DDS", make_dds(), True),
+                ("RAW.BIN", b"not a dds file", False),
+            ]
+        )
+    )
+    out = tmp_path / "out"
+    written = convert_paths([source], out, max_threads=2)
+    assert [path.name for path in written] == ["TEX.png"]
+    assert (out / "TEX.png").is_file()
 
 
 def test_convert_paths_directory_mirrors_tree(tmp_path: Path) -> None:
@@ -702,6 +734,18 @@ def test_cli_convert_png_and_directory(
     assert main(["convert", str(src), str(out)]) == 0
     assert (out / "TEX.png").is_file()
     assert "Converted 1 file" in capsys.readouterr().out
+
+
+def test_cli_convert_max_threads(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    xmd = tmp_path / "MODEL.XMD"
+    xmd.write_bytes(make_xmd())
+    out = tmp_path / "out"
+    assert main(["convert", str(xmd), str(out), "--max-threads", "2", "-q"]) == 0
+    assert (out / "MODEL.gltf").is_file()
+    with pytest.raises(SystemExit):
+        main(["convert", str(xmd), str(out), "--max-threads", "0"])
 
 
 def test_cli_convert_errors(

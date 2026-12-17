@@ -257,6 +257,19 @@ class XPCArchive:
                 f"cannot decompress resource {resource.name!r}: {exc}"
             ) from exc
 
+    def read_prefix(self, target: XPCResource | int | str, length: int = 4) -> bytes:
+        """Return the first ``length`` decompressed bytes of a resource."""
+        resource = self.resolve(target)
+        payload = self._data[resource.offset : resource.offset + resource.compressed_size]
+        if not resource.compressed:
+            return payload[:length]
+        try:
+            return zlib.decompressobj().decompress(payload, length)
+        except zlib.error as exc:
+            raise XPCFormatError(
+                f"cannot decompress resource {resource.name!r}: {exc}"
+            ) from exc
+
 
 def parse_xpc(data: bytes) -> XPCArchive:
     """Parse XPC package bytes."""
