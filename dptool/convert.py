@@ -79,6 +79,7 @@ class MaterialSpec:
     name: str
     base_color: str | None = None
     normal: str | None = None
+    specular: str | None = None
     emissive: str | None = None
 
 
@@ -297,6 +298,7 @@ def _build_materials(
         name: str,
         diffuse: str | None,
         normal: str | None,
+        specular: str | None,
         emissive: str | None,
     ) -> Material:
         pbr = PBRMetallicRoughness(
@@ -314,6 +316,12 @@ def _build_materials(
         )
         if normal:
             material.normalTexture = NormalTextureInfo(index=texture_index(normal))
+        if specular:
+            material.extensions = {
+                "KHR_materials_specular": {
+                    "specularColorTexture": {"index": texture_index(specular)}
+                }
+            }
         if emissive:
             material.emissiveTexture = TextureInfo(index=texture_index(emissive))
             material.emissiveFactor = [1.0, 1.0, 1.0]
@@ -323,7 +331,13 @@ def _build_materials(
         for index, spec in enumerate(material_specs):
             name = spec.name or f"material_{index}"
             material_list.append(
-                make_material(name, spec.base_color, spec.normal, spec.emissive)
+                make_material(
+                    name,
+                    spec.base_color,
+                    spec.normal,
+                    spec.specular,
+                    spec.emissive,
+                )
             )
         return material_list, images, texture_list
 
@@ -336,8 +350,9 @@ def _build_materials(
         name = raw_name or f"material_{len(material_list)}"
         diffuse = lookup.get(name.upper())
         normal = lookup.get((name + "_N").upper())
+        specular = lookup.get((name + "_S").upper())
         emissive = lookup.get((name + "_E").upper())
-        material_list.append(make_material(name, diffuse, normal, emissive))
+        material_list.append(make_material(name, diffuse, normal, specular, emissive))
 
     return material_list, images, texture_list
 
@@ -471,6 +486,11 @@ def convert_xmd_to_gltf(
         skins=[skin] if skin is not None else None,
         textures=texture_list or None,
         images=images or None,
+        extensionsUsed=(
+            ["KHR_materials_specular"]
+            if any(m.extensions for m in material_list)
+            else None
+        ),
     )
 
     target = Path(destination)
@@ -896,6 +916,7 @@ class _Converter:
                         )
                         base = state.by_slot.get((material_id, 0))
                         normal = state.by_slot.get((material_id, 1))
+                        specular = state.by_slot.get((material_id, 2))
                         emissive = state.by_slot.get((material_id, 3))
                         specs.append(
                             MaterialSpec(
@@ -908,6 +929,11 @@ class _Converter:
                                 normal=(
                                     _relative_uri(normal, target.parent)
                                     if normal is not None
+                                    else None
+                                ),
+                                specular=(
+                                    _relative_uri(specular, target.parent)
+                                    if specular is not None
                                     else None
                                 ),
                                 emissive=(

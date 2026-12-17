@@ -436,17 +436,26 @@ def test_xmd_gltf_links_textures(tmp_path: Path) -> None:
         textures={
             "MAT": "mat.png",
             "MAT_N": "mat_n.png",
+            "MAT_S": "mat_s.png",
             "MAT_E": "mat_e.png",
         },
     )
     gltf = json.loads(output.read_text())
-    assert [image["uri"] for image in gltf["images"]] == ["mat.png", "mat_n.png", "mat_e.png"]
+    assert [image["uri"] for image in gltf["images"]] == [
+        "mat.png",
+        "mat_n.png",
+        "mat_s.png",
+        "mat_e.png",
+    ]
+    assert gltf["extensionsUsed"] == ["KHR_materials_specular"]
     material = gltf["materials"][0]
     assert material["alphaMode"] == "MASK"
     assert material["alphaCutoff"] == 0.8
     assert material["pbrMetallicRoughness"]["baseColorTexture"]["index"] == 0
     assert material["normalTexture"]["index"] == 1
-    assert material["emissiveTexture"]["index"] == 2
+    assert material["emissiveTexture"]["index"] == 3
+    specular = material["extensions"]["KHR_materials_specular"]
+    assert specular["specularColorTexture"]["index"] == 2
 
 
 # -- XPC / DDS ------------------------------------------------------------
@@ -587,7 +596,13 @@ def test_convert_paths_model_with_sibling_textures(tmp_path: Path) -> None:
     names = sorted(path.name for path in written)
     assert names == ["MAT.png", "MAT_N.png", "MAT_S.png", "MODEL.gltf"]
     gltf = json.loads((out / "MODEL.gltf").read_text())
-    assert [image["uri"] for image in gltf["images"]] == ["MAT.png", "MAT_N.png"]
+    assert [image["uri"] for image in gltf["images"]] == [
+        "MAT.png",
+        "MAT_N.png",
+        "MAT_S.png",
+    ]
+    specular = gltf["materials"][0]["extensions"]["KHR_materials_specular"]
+    assert specular["specularColorTexture"]["index"] == 2
 
 
 def test_convert_paths_jobs(tmp_path: Path) -> None:
@@ -671,7 +686,7 @@ def test_convert_paths_uses_xpc_material_blocks(tmp_path: Path) -> None:
                 [
                     ("B.DDS", dds, False),
                     ("B_N.DDS", dds, True),
-                    ("", b"", False),
+                    ("B_S.DDS", dds, False),
                     ("B_E.DDS", dds, False),
                 ],
             ]
@@ -685,10 +700,14 @@ def test_convert_paths_uses_xpc_material_blocks(tmp_path: Path) -> None:
     assert [material["name"] for material in materials] == ["B"]
     assert materials[0]["pbrMetallicRoughness"]["baseColorTexture"]["index"] == 0
     assert materials[0]["normalTexture"]["index"] == 1
-    assert materials[0]["emissiveTexture"]["index"] == 2
+    assert materials[0]["emissiveTexture"]["index"] == 3
+    assert gltf["extensionsUsed"] == ["KHR_materials_specular"]
+    specular = materials[0]["extensions"]["KHR_materials_specular"]
+    assert specular["specularColorTexture"]["index"] == 2
     assert [image["uri"] for image in gltf["images"]] == [
         "B.png",
         "B_N.png",
+        "B_S.png",
         "B_E.png",
     ]
     primitive = gltf["meshes"][0]["primitives"][0]
@@ -720,7 +739,12 @@ def test_xpc_material_slots_avoid_truncated_name_collisions(
     out = tmp_path / "out"
     convert_paths([source / "MODEL.XMD"], out)
     gltf = json.loads((out / "MODEL.gltf").read_text())
-    assert [image["uri"] for image in gltf["images"]] == [f"{name}.png"]
+    assert [image["uri"] for image in gltf["images"]] == [
+        f"{name}.png",
+        f"{name}_S.png",
+    ]
+    specular = gltf["materials"][0]["extensions"]["KHR_materials_specular"]
+    assert specular["specularColorTexture"]["index"] == 1
     assert (out / f"{name}.png").is_file()
     assert (out / f"{name}_S.png").is_file()
 
