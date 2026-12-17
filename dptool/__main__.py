@@ -1,4 +1,4 @@
-"""Allow ``python -m dpextract``."""
+"""Allow ``python -m dptool``."""
 
 import sys
 

@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "dpextract"
+name = "dptool"
 version = "0.1.0"
 description = "Explore and rip assets from Deadly Premonition: The Director's Cut (DPSerial archives)"
 readme = "README.md"
@@ -11,10 +11,10 @@ requires-python = ">=3.10"
 license = { text = "MIT" }
 
 [project.scripts]
-dpextract = "dpextract.cli:main"
+dptool = "dptool.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["dpextract*"]
+include = ["dptool*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

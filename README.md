@@ -1,4 +1,4 @@
-# dpextract
+# dptool
 
 A Python library and CLI for exploring and ripping assets from
 **Deadly Premonition: The Director's Cut** (PC).
@@ -14,30 +14,30 @@ pip install -e .
 pip install -e . pytest
 ```
 
-Without installing, `python -m dpextract ...` works from the repo root.
+Without installing, `python -m dptool ...` works from the repo root.
 
 ## CLI
 
 ```sh
 # every file name in all archive parts (a directory is expanded to DPSerial.NNN)
-dpextract list game/updata/_flink
+dptool list game/updata/_flink
 
 # with size and offset, and the archive each file lives in
-dpextract list game/updata/_flink -l --archive
+dptool list game/updata/_flink -l --archive
 
 # filter (fnmatch, case-insensitive, * also matches /)
-dpextract list game/updata/_flink --glob '*.XPC'
-dpextract list game/updata/_flink --glob 'UPDATA/BG/*' --glob '*.PRM'
+dptool list game/updata/_flink --glob '*.XPC'
+dptool list game/updata/_flink --glob 'UPDATA/BG/*' --glob '*.PRM'
 
 # machine-readable
-dpextract list game/updata/_flink --json
-dpextract list game/updata/_flink --count
+dptool list game/updata/_flink --json
+dptool list game/updata/_flink --count
 ```
 
 Sample output:
 
 ```
-$ dpextract list game/updata/_flink -l --archive | head -3
+$ dptool list game/updata/_flink -l --archive | head -3
      10448         260  DPSerial.001    UPDATA/BG/BG.PRM
        304       10984  DPSerial.001    UPDATA/BG/CLDPER.PRM
        400       11564  DPSerial.001    UPDATA/BG/CLRCOL.PRM
@@ -49,11 +49,11 @@ $ dpextract list game/updata/_flink -l --archive | head -3
 
 ```sh
 # whole archive, unzip-style: extract ARCHIVE [FILE ...] OUT_DIR
-dpextract extract game/updata/_flink/DPSerial.001 out/
+dptool extract game/updata/_flink/DPSerial.001 out/
 
 # just some files (exact names, case-insensitive, or fnmatch patterns)
-dpextract extract game/updata/_flink/DPSerial.001 UPDATA/BG/BG.PRM out/
-dpextract extract game/updata/_flink/DPSerial.003 '*.XPC' out/
+dptool extract game/updata/_flink/DPSerial.001 UPDATA/BG/BG.PRM out/
+dptool extract game/updata/_flink/DPSerial.003 '*.XPC' out/
 ```
 
 * No `FILE` arguments → everything in the archive is extracted.
@@ -67,7 +67,7 @@ dpextract extract game/updata/_flink/DPSerial.003 '*.XPC' out/
 * Note: `extract` takes one archive file, not a directory of parts.
 
 ```
-$ dpextract extract game/updata/_flink/DPSerial.001 'UPDATA/BG/*COL*.PRM' out/
+$ dptool extract game/updata/_flink/DPSerial.001 'UPDATA/BG/*COL*.PRM' out/
 UPDATA/BG/CLRCOL.PRM
 UPDATA/BG/COLCOL.PRM
 UPDATA/BG/FOGCOL.PRM
@@ -84,7 +84,7 @@ inside those files and is not touched yet.
 ## Library
 
 ```python
-from dpextract import DPSerialArchive, open_archives
+from dptool import DPSerialArchive, open_archives
 
 archive = DPSerialArchive("game/updata/_flink/DPSerial.001")
 print(len(archive))                     # 7535 entries

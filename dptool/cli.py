@@ -1,4 +1,4 @@
-"""Command line interface for :mod:`dpextract`."""
+"""Command line interface for :mod:`dptool`."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from .archive import (
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="dpextract",
+        prog="dptool",
         description=(
             "Explore and rip assets from Deadly Premonition: The Director's Cut "
             "(DPSerial archives)."
@@ -39,9 +39,9 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "examples:\n"
-            "  dpextract list game/updata/_flink\n"
-            "  dpextract list game/updata/_flink --glob '*.XPC' -l\n"
-            "  dpextract list game/updata/_flink/DPSerial.001 --count\n"
+            "  dptool list game/updata/_flink\n"
+            "  dptool list game/updata/_flink --glob '*.XPC' -l\n"
+            "  dptool list game/updata/_flink/DPSerial.001 --count\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -87,9 +87,9 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "examples:\n"
-            "  dpextract extract game/updata/_flink/DPSerial.001 out\n"
-            "  dpextract extract game/updata/_flink/DPSerial.001 UPDATA/BG/BG.PRM out\n"
-            "  dpextract extract game/updata/_flink/DPSerial.001 '*.XPC' out\n"
+            "  dptool extract game/updata/_flink/DPSerial.001 out\n"
+            "  dptool extract game/updata/_flink/DPSerial.001 UPDATA/BG/BG.PRM out\n"
+            "  dptool extract game/updata/_flink/DPSerial.001 '*.XPC' out\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -184,7 +184,7 @@ def _cmd_extract(args: argparse.Namespace) -> int:
         entries = archive.select(args.members) if args.members else list(archive.entries)
     except KeyError as exc:
         print(
-            f"dpextract: error: not found in {args.archive}: {exc.args[0]}",
+            f"dptool: error: not found in {args.archive}: {exc.args[0]}",
             file=sys.stderr,
         )
         return 1
@@ -250,7 +250,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         os.dup2(devnull, sys.stdout.fileno())
         return 0
     except (ArchiveFormatError, OSError) as exc:
-        print(f"dpextract: error: {exc}", file=sys.stderr)
+        print(f"dptool: error: {exc}", file=sys.stderr)
         return 1
 
 

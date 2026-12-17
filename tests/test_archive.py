@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from dpextract import (
+from dptool import (
     NAME_FIELD_SIZE,
     RECORD_HEADER_SIZE,
     ArchiveFormatError,
@@ -20,7 +20,7 @@ from dpextract import (
     find_archive_parts,
     normalize_name,
 )
-from dpextract.cli import main
+from dptool.cli import main
 
 PREFIX = "D:\\programmer_PC\\main\\"
 
