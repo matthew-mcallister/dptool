@@ -736,6 +736,22 @@ def test_cli_convert_png_and_directory(
     assert "Converted 1 file" in capsys.readouterr().out
 
 
+def test_cli_convert_flag_placement(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = tmp_path / "FIRST.XMD"
+    first.write_bytes(make_xmd())
+    second = tmp_path / "SECOND.XMD"
+    second.write_bytes(make_xmd())
+    out = tmp_path / "out"
+
+    argv = ["convert", str(first), str(second), "-q", "--max-threads", "2", str(out)]
+    assert main(argv) == 0
+    assert capsys.readouterr().out == ""
+    assert (out / "FIRST.gltf").is_file()
+    assert (out / "SECOND.gltf").is_file()
+
+
 def test_cli_convert_max_threads(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

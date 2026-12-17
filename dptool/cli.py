@@ -21,7 +21,9 @@ from .xmd import XMDFormatError
 from .xpc import XPCFormatError
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parsers() -> tuple[
+    argparse.ArgumentParser, dict[str, argparse.ArgumentParser]
+]:
     parser = argparse.ArgumentParser(
         prog="dptool",
         description=(
@@ -32,6 +34,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     subparsers = parser.add_subparsers(dest="command", metavar="command", required=True)
+    commands: dict[str, argparse.ArgumentParser] = {}
 
     listing = subparsers.add_parser(
         "list",
@@ -48,7 +51,8 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    listing.set_defaults(func=_cmd_list)
+    listing.set_defaults(func=_cmd_list, command="list")
+    commands["list"] = listing
     listing.add_argument(
         "paths",
         nargs="+",
@@ -96,7 +100,8 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    extracting.set_defaults(func=_cmd_extract)
+    extracting.set_defaults(func=_cmd_extract, command="extract")
+    commands["extract"] = extracting
     extracting.add_argument(
         "archive",
         metavar="ARCHIVE",
@@ -134,7 +139,8 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    converting.set_defaults(func=_cmd_convert)
+    converting.set_defaults(func=_cmd_convert, command="convert")
+    commands["convert"] = converting
     converting.add_argument(
         "inputs",
         nargs="+",
@@ -157,7 +163,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "-q", "--quiet", action="store_true",
         help="do not print the converted files",
     )
-    return parser
+    return parser, commands
 
 
 def _positive_int(value: str) -> int:
@@ -279,51 +285,17 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     return 0
 
 
-#: Bare flags accepted by position-sensitive commands that can be hoisted
-#: ahead of the positionals.
-_HOISTED_OPTIONS = frozenset({"-q", "--quiet", "-h", "--help"})
-
-
-def _hoist_options(argv: Sequence[str]) -> list[str]:
-    """Move options in front of positionals before argparse sees them.
-
-    argparse cannot match options sandwiched between a ``nargs="*"`` or
-    ``nargs="+"`` positional and the positional that follows it, so
-    ``extract a.001 file -q out`` would fail.  Hoisting known flags and the
-    ``--max-threads`` option ahead of the positionals keeps those forms
-    working.
-    """
-    options: list[str] = []
-    rest: list[str] = []
-    literal = False
-    index = 0
-    while index < len(argv):
-        token = argv[index]
-        if literal:
-            rest.append(token)
-        elif token == "--":
-            literal = True
-            rest.append(token)
-        elif token in _HOISTED_OPTIONS or token.startswith("--max-threads="):
-            options.append(token)
-        elif token == "--max-threads":
-            options.append(token)
-            if index + 1 < len(argv):
-                index += 1
-                options.append(argv[index])
-        else:
-            rest.append(token)
-        index += 1
-    return options + rest
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
-    if args_list and args_list[0] in {"extract", "convert"}:
-        args_list = [args_list[0], *_hoist_options(args_list[1:])]
-
-    parser = _build_parser()
-    args = parser.parse_args(args_list)
+    parser, commands = _build_parsers()
+    if args_list and args_list[0] in commands:
+        # Subparsers always parse with parse_args, which cannot handle options
+        # between a variable-length positional and the positional after it
+        # (e.g. `extract ARCHIVE FILE -q OUT_DIR`).  Parse the command directly
+        # with parse_intermixed_args instead.
+        args = commands[args_list[0]].parse_intermixed_args(args_list[1:])
+    else:
+        args = parser.parse_args(args_list)
     try:
         return args.func(args)
     except BrokenPipeError:
