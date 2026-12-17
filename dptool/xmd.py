@@ -1,8 +1,11 @@
-"""Reader for Deadly Premonition ``XMD`` models (magic ``XMD3``).
+"""Reader for Deadly Premonition ``XMD`` models (magic ``XMD2``/``XMD3``).
 
-An ``XMD`` file may either store the ``XMD3`` payload directly or wrap it in an
-``XZP1`` zlib container.  The payload holds materials, a skeleton, shapes with
-their geometry, and per-shape bone palettes.
+An ``XMD`` file may either store the payload directly or wrap it in an ``XZP1``
+zlib container.  The payload holds materials, a skeleton, shapes with their
+geometry, and per-shape bone palettes.  Shape material IDs index the companion
+XPC package's material-block table (``0xFFFF`` means unassigned).  Legacy
+``XMD2`` files use a 144-byte header, 64-byte shapes and fixed-point
+normals/tangents.
 
 Format notes are based on
 https://reshax.com/topic/19384-deadly-premonition-pc-xmd/
@@ -29,6 +32,8 @@ __all__ = [
 ]
 
 _HEADER_SIZE = 172
+_XMD2_HEADER_SIZE = 144
+_XMD2_SHAPE_SIZE = 64
 _SHAPE_SIZE = 80
 _BONE_SIZE = 144
 _PALETTE_RECORD_SIZE = 80
@@ -36,6 +41,7 @@ _PALETTE_DATA_SIZE = 76
 _NAME_ENCODING = "cp932"
 
 _XMD_MAGIC = b"XMD3"
+_XMD2_MAGIC = b"XMD2"
 _XZP_MAGIC = b"XZP1"
 _STRIP_ENDER = 0xFFFF
 
@@ -62,7 +68,8 @@ class XMDShape:
     """One drawable shape (a mesh piece) inside a model."""
 
     name: str
-    #: Index into the model's material table, or ``None`` if unassigned.
+    #: Material ID into the companion XPC package's material-block table, or
+    #: ``None`` for the 0xFFFF sentinel.
     material_index: int | None
     primary_bone: int
     #: Bounding volume stored in the file: centre, half extents and radius.
@@ -106,7 +113,7 @@ class MeshData:
 
 
 def unwrap_xmd(data: bytes) -> bytes:
-    """Return the raw ``XMD3`` payload from a file or ``XZP1`` wrapper."""
+    """Return the raw XMD payload from a file or ``XZP1`` wrapper."""
     if data[:4] == _XZP_MAGIC:
         if len(data) < 16:
             raise XMDFormatError("truncated XZP1 header")
@@ -122,7 +129,7 @@ def unwrap_xmd(data: bytes) -> bytes:
                 f"XZP1 size mismatch: header says {uncompressed_size}, got {len(payload)}"
             )
         data = payload
-    if data[:4] != _XMD_MAGIC:
+    if data[:4] not in (_XMD_MAGIC, _XMD2_MAGIC):
         raise XMDFormatError(f"not an XMD model (magic {data[:4]!r})")
     return data
 
@@ -142,6 +149,10 @@ class XMDModel:
     shapes: list[XMDShape]
     bone_palettes: list[list[int]]
     _data: bytes = b""
+    _index_base: int = 0
+    _element_base: int = 0
+    _normal_skin_base: int = 0
+    _fixed_normals: bool = False
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "XMDModel":
@@ -161,6 +172,34 @@ class XMDModel:
         """Yield ``(shape, mesh_data)`` for every shape in the model."""
         for shape in self.shapes:
             yield shape, self.mesh_data(shape)
+
+    def material_index_for_id(self, material_id: int | None) -> int | None:
+        """Resolve an XPC material ID to an index in :attr:`material_names`.
+
+        Models with their own XPC use contiguous material IDs matching the
+        local material table.  Models that share a larger XPC (mostly BG
+        levels) use sparse IDs into that package's material-block table; in
+        that case the local names correspond to the used IDs in ascending
+        order.  Return ``None`` when the ID cannot be resolved locally.
+        """
+        if material_id is None:
+            return None
+        used_ids = sorted(
+            {
+                shape.material_index
+                for shape in self.shapes
+                if shape.material_index is not None
+            }
+        )
+        if not self.material_names:
+            return None
+        if material_id not in used_ids:
+            return None
+        if len(used_ids) == len(self.material_names):
+            return used_ids.index(material_id)
+        if material_id < len(self.material_names):
+            return material_id
+        return None
 
 
 def parse_xmd(data: bytes) -> XMDModel:
@@ -183,6 +222,8 @@ def _vertex_layout(element_stride: int, data: bytes) -> str:
 
 def _parse_xmd(raw: bytes) -> XMDModel:
     data = unwrap_xmd(raw)
+    if data[:4] == _XMD2_MAGIC:
+        return _parse_xmd2(data)
     if len(data) < _HEADER_SIZE:
         raise XMDFormatError("truncated XMD header")
 
@@ -258,10 +299,6 @@ def _parse_xmd(raw: bytes) -> XMDModel:
         )
         raw_material = struct.unpack_from("<H", data, start + 14)[0]
         material_index = None if raw_material == 0xFFFF else raw_material
-        if material_index is not None and material_index >= material_count:
-            raise XMDFormatError(
-                f"shape {name!r} references missing material {material_index}"
-            )
         _unknown0, primary_bone = struct.unpack_from("<hh", data, start + 16)
         center = struct.unpack_from("<3f", data, start + 24)
         half_extents = struct.unpack_from("<3f", data, start + 36)
@@ -309,8 +346,127 @@ def _parse_xmd(raw: bytes) -> XMDModel:
         shapes=shapes,
         bone_palettes=palettes,
         _data=data,
+        _index_base=index_base,
+        _element_base=element_base,
+        _normal_skin_base=normal_skin_base,
     )
     return model
+
+
+def _parse_xmd2(data: bytes) -> XMDModel:
+    if len(data) < _XMD2_HEADER_SIZE:
+        raise XMDFormatError("truncated XMD header")
+
+    resource_size = _u32(data, 4)
+    total_index_count = _u32(data, 8)
+    total_element_count = _u32(data, 12)
+    material_count, bone_count = struct.unpack_from("<HH", data, 0x14)
+    shape_count = _u32(data, 0x18)
+    element_stride = data[0x21]
+    normal_skin_stride = data[0x22]
+    material_offset = _u32(data, 0x4C)
+    bone_offset = _u32(data, 0x50)
+    shape_offset = _u32(data, 0x54)
+    index_base = _u32(data, 0x70)
+    element_base = _u32(data, 0x74)
+    normal_skin_base = _u32(data, 0x78)
+
+    if element_stride != 24:
+        raise XMDFormatError(f"unsupported XMD2 element stride {element_stride}")
+    if resource_size and resource_size > len(data):
+        raise XMDFormatError(
+            f"XMD claims {resource_size} bytes but payload is {len(data)}"
+        )
+
+    def _check(offset: int, length: int, what: str) -> None:
+        if length < 0 or offset < 0 or offset + length > len(data):
+            raise XMDFormatError(f"{what} lies outside the file")
+
+    _check(material_offset, material_count * 16, "material table")
+    _check(bone_offset, bone_count * _BONE_SIZE, "bone table")
+    _check(shape_offset, shape_count * _XMD2_SHAPE_SIZE, "shape table")
+
+    material_names: list[str] = []
+    for i in range(material_count):
+        start = material_offset + i * 16
+        raw_name = data[start : start + 16].split(b"\0", 1)[0]
+        material_names.append(raw_name.decode(_NAME_ENCODING, errors="replace"))
+
+    bones: list[XMDBone] = []
+    for i in range(bone_count):
+        start = bone_offset + i * _BONE_SIZE
+        name = data[start : start + 15].split(b"\0", 1)[0].decode(
+            _NAME_ENCODING, errors="replace"
+        )
+        parent_byte = data[start + 15]
+        if parent_byte == 0xFF:
+            parent = None
+        elif parent_byte < bone_count:
+            parent = parent_byte
+        else:
+            raise XMDFormatError(
+                f"bone {i} has out-of-range parent index {parent_byte}"
+            )
+        local = struct.unpack_from("<16f", data, start + 16)
+        inverse = struct.unpack_from("<16f", data, start + 80)
+        bones.append(XMDBone(name, parent, local, inverse))
+
+    shapes: list[XMDShape] = []
+    for i in range(shape_count):
+        start = shape_offset + i * _XMD2_SHAPE_SIZE
+        name = data[start : start + 10].split(b"\0", 1)[0].decode(
+            _NAME_ENCODING, errors="replace"
+        )
+        raw_material = struct.unpack_from("<H", data, start + 10)[0]
+        material_index = raw_material if raw_material < material_count else None
+        index_count, element_count, index_offset, element_offset = struct.unpack_from(
+            "<4I", data, start + 48
+        )
+        _check(index_base + index_offset * 2, index_count * 2, f"indices of {name!r}")
+        _check(
+            element_base + element_offset * element_stride,
+            element_count * element_stride,
+            f"elements of {name!r}",
+        )
+        if normal_skin_base:
+            _check(
+                normal_skin_base + element_offset * normal_skin_stride,
+                element_count * normal_skin_stride,
+                f"normal/skin data of {name!r}",
+            )
+        shapes.append(
+            XMDShape(
+                name=name,
+                material_index=material_index,
+                primary_bone=0,
+                center=(0.0, 0.0, 0.0),
+                half_extents=(0.0, 0.0, 0.0),
+                radius=0.0,
+                index_count=index_count,
+                element_count=element_count,
+                index_offset=index_offset,
+                element_offset=element_offset,
+                flags=0,
+            )
+        )
+
+    return XMDModel(
+        size=len(data),
+        total_index_count=total_index_count,
+        total_element_count=total_element_count,
+        element_stride=element_stride,
+        normal_skin_stride=normal_skin_stride,
+        vertex_layout="float24",
+        material_names=material_names,
+        bones=bones,
+        shapes=shapes,
+        bone_palettes=[list(range(bone_count))],
+        _data=data,
+        _index_base=index_base,
+        _element_base=element_base,
+        _normal_skin_base=normal_skin_base,
+        _fixed_normals=True,
+    )
 
 
 def _decode_shape(model: XMDModel, shape: XMDShape) -> MeshData:
@@ -318,7 +474,7 @@ def _decode_shape(model: XMDModel, shape: XMDShape) -> MeshData:
     layout = model.vertex_layout
     stride = model.element_stride
     count = shape.element_count
-    element_start = _u32(data, 144) + shape.element_offset * stride
+    element_start = model._element_base + shape.element_offset * stride
     raw = data[element_start : element_start + count * stride]
     elements = np.frombuffer(raw, dtype=np.uint8).reshape(count, stride)
 
@@ -394,23 +550,29 @@ def _decode_shape(model: XMDModel, shape: XMDShape) -> MeshData:
     tangents: np.ndarray | None = None
     colors: np.ndarray | None = None
     normal_stride = model.normal_skin_stride
-    normal_base = _u32(data, 148)
+    normal_base = model._normal_skin_base
     if normal_base and normal_stride in (12, 16) and count:
         normal_start = normal_base + shape.element_offset * normal_stride
-        ns = np.frombuffer(
-            data[normal_start : normal_start + count * normal_stride], dtype=np.uint8
-        ).reshape(count, normal_stride)
-        normals = ns[:, 0:6].copy().view("<f2").reshape(count, 3).astype(np.float32)
-        tangents = ns[:, 6:12].copy().view("<f2").reshape(count, 3).astype(np.float32)
-        if not np.isfinite(normals).all():
-            normals = None
-        if not np.isfinite(tangents).all():
-            tangents = None
-        if normal_stride == 16:
-            colors = ns[:, 12:16].copy()
+        if model._fixed_normals:
+            ns = np.frombuffer(
+                data[normal_start : normal_start + count * normal_stride], dtype="<i2"
+            ).reshape(count, normal_stride // 2)
+            normals = ns[:, 0:3].astype(np.float32) / 32767.0
+            tangents = ns[:, 4:7].astype(np.float32) / 32767.0
+        else:
+            ns = np.frombuffer(
+                data[normal_start : normal_start + count * normal_stride], dtype=np.uint8
+            ).reshape(count, normal_stride)
+            normals = ns[:, 0:6].copy().view("<f2").reshape(count, 3).astype(np.float32)
+            tangents = ns[:, 6:12].copy().view("<f2").reshape(count, 3).astype(np.float32)
+            if not np.isfinite(normals).all():
+                normals = None
+            if not np.isfinite(tangents).all():
+                tangents = None
+            if normal_stride == 16:
+                colors = ns[:, 12:16].copy()
 
-    index_base = _u32(data, 140)
-    index_start = index_base + shape.index_offset * 2
+    index_start = model._index_base + shape.index_offset * 2
     raw_indices = np.frombuffer(
         data[index_start : index_start + shape.index_count * 2], dtype="<u2"
     )

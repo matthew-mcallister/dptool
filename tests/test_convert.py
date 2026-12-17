@@ -77,6 +77,47 @@ def make_xpc(resources: list[tuple[str, bytes, bool]]) -> bytes:
     return bytes(header) + bytes(definitions) + bytes(payloads)
 
 
+
+def make_xpc_materials(
+    blocks: list[list[tuple[str, bytes, bool]]], *, slots: int = 5
+) -> bytes:
+    material_count = len(blocks)
+    definition_offset = 64
+    data_offset = definition_offset + material_count * slots * 32
+    definitions = bytearray(material_count * slots * 32)
+    payloads = bytearray()
+    resource_count = 0
+    for block, resources in enumerate(blocks):
+        for slot, (name, data, compressed) in enumerate(resources):
+            if not name:
+                continue
+            encoded = zlib.compress(data) if compressed else data
+            entry = definition_offset + (block * slots + slot) * 32
+            definitions[entry - definition_offset : entry - definition_offset + 16] = name.encode(
+                "cp932"
+            )[:16].ljust(16, b"\0")
+            offset = data_offset + len(payloads)
+            struct.pack_into(
+                "<IIHHI",
+                definitions,
+                entry - definition_offset + 16,
+                offset if encoded else 0,
+                len(encoded),
+                3,
+                int(compressed),
+                0,
+            )
+            payloads += encoded
+            resource_count += 1
+    total_size = data_offset + len(payloads)
+    header = bytearray(definition_offset)
+    header[0:4] = b"XPC2"
+    struct.pack_into("<I", header, 4, total_size)
+    struct.pack_into("<HHH", header, 8, resource_count, material_count, slots)
+    struct.pack_into("<II", header, 32, definition_offset, data_offset)
+    return bytes(header) + bytes(definitions) + bytes(payloads)
+
+
 def _pack_name(name: str, width: int) -> bytes:
     return name.encode("cp932")[:width].ljust(width, b"\0")
 
@@ -86,8 +127,11 @@ def make_xmd(
     layout: str = "half20",
     compressed: bool = False,
     material_name: str = "MAT",
+    material_names: list[str] | None = None,
     shape_name: str = "TRI",
+    material_id: int = 0,
 ) -> bytes:
+    names = material_names if material_names is not None else [material_name]
     element_stride = {"half20": 20, "float24": 24, "float20": 20}[layout]
     if layout == "half20":
         element = bytearray()
@@ -123,7 +167,7 @@ def make_xmd(
         normal_skin += struct.pack("<3e", 0.0, 0.0, 1.0)
         normal_skin += struct.pack("<3e", 1.0, 0.0, 0.0)
 
-    materials = _pack_name(material_name, 16)
+    materials = b"".join(_pack_name(name, 16) for name in names)
 
     bones = bytearray()
     identity = (
@@ -154,7 +198,7 @@ def make_xmd(
 
     shape = bytearray(80)
     shape[0:14] = _pack_name(shape_name, 14)
-    struct.pack_into("<HhhI", shape, 14, 0, -1, 1, 0)
+    struct.pack_into("<HhhI", shape, 14, material_id, -1, 1, 0)
     struct.pack_into("<7f", shape, 24, 0.5, 0.5, 0.0, 0.5, 0.5, 0.0, 1.0)
     struct.pack_into("<5I", shape, 52, 4, 4, 0, 0, 0x100)
 
@@ -192,7 +236,7 @@ def make_xmd(
     header[0:4] = b"XMD3"
     struct.pack_into("<II", header, 4, cursor, 4)
     struct.pack_into("<I", header, 12, 4)
-    struct.pack_into("<HH", header, 40, 1, 2)
+    struct.pack_into("<HH", header, 40, len(names), 2)
     struct.pack_into("<I", header, 44, 1)
     header[52] = 0 if layout == "float20" else 1
     header[57] = element_stride
@@ -268,6 +312,50 @@ def test_parse_xmd_compressed_wrapper() -> None:
 def test_parse_xmd_rejects_bad_magic() -> None:
     with pytest.raises(XMDFormatError):
         parse_xmd(b"nope" * 64)
+
+
+def test_xmd_shape_material_ids_are_xpc_ids() -> None:
+    data = bytearray(make_xmd())
+    shape_offset = struct.unpack_from("<I", data, 108)[0]
+    struct.pack_into("<H", data, shape_offset + 14, 97)
+    model = parse_xmd(bytes(data))
+    assert model.shapes[0].material_index == 97
+    assert model.material_index_for_id(97) == 0
+
+
+def test_xmd_material_id_lookup_sparse() -> None:
+    from dptool.xmd import XMDModel, XMDShape
+
+    def shape(material_id: int) -> XMDShape:
+        return XMDShape(
+            name="S",
+            material_index=material_id,
+            primary_bone=0,
+            center=(0.0, 0.0, 0.0),
+            half_extents=(0.0, 0.0, 0.0),
+            radius=0.0,
+            index_count=0,
+            element_count=0,
+            index_offset=0,
+            element_offset=0,
+            flags=0,
+        )
+
+    model = XMDModel(
+        size=0,
+        total_index_count=0,
+        total_element_count=0,
+        element_stride=20,
+        normal_skin_stride=12,
+        vertex_layout="float20",
+        material_names=["A", "B"],
+        bones=[],
+        shapes=[shape(11), shape(12)],
+        bone_palettes=[],
+    )
+    assert model.material_index_for_id(11) == 0
+    assert model.material_index_for_id(12) == 1
+    assert model.material_index_for_id(99) is None
 
 
 def test_convert_xmd_to_gltf(tmp_path: Path) -> None:
@@ -350,6 +438,30 @@ def test_parse_xpc_and_read_resources() -> None:
     assert archive[0].stem == "FIRST"
 
 
+def test_parse_xpc_material_blocks() -> None:
+    dds = make_dds()
+    container = make_xpc_materials(
+        [
+            [("FIRST.DDS", dds, False)],
+            [("SECOND.DDS", dds, False), ("SECOND_N.DDS", dds, True)],
+            [("", b"", False), ("THIRD.DDS", dds, False)],
+        ]
+    )
+    archive = parse_xpc(container)
+    assert archive.material_count == 3
+    assert archive.slots_per_material == 5
+    assert [resource.name for resource in archive] == [
+        "FIRST.DDS",
+        "SECOND.DDS",
+        "SECOND_N.DDS",
+        "THIRD.DDS",
+    ]
+    assert [resource.material_index for resource in archive] == [0, 1, 1, 2]
+    assert archive.material_names == ["FIRST", "SECOND", "THIRD"]
+    assert archive.read(archive[0]) == dds
+    assert archive.read(archive[2]) == dds
+
+
 def test_parse_xpc_rejects_bad_file() -> None:
     with pytest.raises(XPCFormatError):
         XPCArchive.from_bytes(b"not an xpc" * 16)
@@ -423,6 +535,137 @@ def test_convert_paths_directory_mirrors_tree(tmp_path: Path) -> None:
         "a/b/MODEL.gltf",
         "TEX.png",
     }
+
+
+def test_convert_paths_uses_xpc_material_blocks(tmp_path: Path) -> None:
+    dds = make_dds()
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "MODEL.XMD").write_bytes(
+        make_xmd(material_names=["UNUSED", "B"], material_id=1)
+    )
+    (source / "MODEL.XPC").write_bytes(
+        make_xpc_materials(
+            [
+                [("UNUSED.DDS", dds, False)],
+                [
+                    ("B.DDS", dds, False),
+                    ("B_N.DDS", dds, True),
+                    ("", b"", False),
+                    ("B_E.DDS", dds, False),
+                ],
+            ]
+        )
+    )
+
+    out = tmp_path / "out"
+    convert_paths([source / "MODEL.XMD"], out)
+    gltf = json.loads((out / "MODEL.gltf").read_text())
+    materials = gltf["materials"]
+    assert [material["name"] for material in materials] == ["B"]
+    assert materials[0]["pbrMetallicRoughness"]["baseColorTexture"]["index"] == 0
+    assert materials[0]["normalTexture"]["index"] == 1
+    assert materials[0]["emissiveTexture"]["index"] == 2
+    assert [image["uri"] for image in gltf["images"]] == [
+        "B.png",
+        "B_N.png",
+        "B_E.png",
+    ]
+    primitive = gltf["meshes"][0]["primitives"][0]
+    assert primitive["material"] == 0
+
+
+def test_xpc_material_slots_avoid_truncated_name_collisions(
+    tmp_path: Path,
+) -> None:
+    dds = make_dds()
+    source = tmp_path / "src"
+    source.mkdir()
+    name = "LV22N_T_CEILING"
+    (source / "MODEL.XMD").write_bytes(
+        make_xmd(material_names=[name], material_id=0)
+    )
+    (source / "MODEL.XPC").write_bytes(
+        make_xpc_materials(
+            [
+                [
+                    (f"{name}.DDS", dds, False),
+                    ("", b"", False),
+                    (f"{name}_S.DDS", dds, True),
+                ]
+            ]
+        )
+    )
+
+    out = tmp_path / "out"
+    convert_paths([source / "MODEL.XMD"], out)
+    gltf = json.loads((out / "MODEL.gltf").read_text())
+    assert [image["uri"] for image in gltf["images"]] == [f"{name}.png"]
+    assert (out / f"{name}.png").is_file()
+    assert (out / f"{name}_S.png").is_file()
+
+
+def test_convert_paths_finds_shared_xpc_across_archive_roots(
+    tmp_path: Path,
+) -> None:
+    dds = make_dds()
+    source = tmp_path / "tree"
+    xmd_dir = source / "002" / "UPDATA" / "BG"
+    xpc_dir = source / "003" / "UPDATA" / "BG"
+    xmd_dir.mkdir(parents=True)
+    xpc_dir.mkdir(parents=True)
+    (xmd_dir / "MODEL.XMD").write_bytes(make_xmd(material_names=["MAT"]))
+    (xpc_dir / "MODEL.XPC").write_bytes(
+        make_xpc_materials([[("MAT.DDS", dds, False)]])
+    )
+
+    out = tmp_path / "out"
+    convert_paths([source], out)
+    gltf_path = out / "002" / "UPDATA" / "BG" / "MODEL.gltf"
+    gltf = json.loads(gltf_path.read_text())
+    assert gltf["materials"][0]["name"] == "MAT"
+    uri = gltf["images"][0]["uri"]
+    assert uri == "../../../003/UPDATA/BG/MAT.png"
+    assert (gltf_path.parent / uri).resolve() == (
+        out / "003" / "UPDATA" / "BG" / "MAT.png"
+    ).resolve()
+
+
+def test_convert_paths_finds_shared_xpc_in_same_directory(tmp_path: Path) -> None:
+    dds = make_dds()
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "MODEL.XMD").write_bytes(
+        make_xmd(material_names=["SHARED"], material_id=1)
+    )
+    (source / "OTHER.XPC").write_bytes(
+        make_xpc_materials(
+            [
+                [("FIRST.DDS", dds, False)],
+                [("SHARED.DDS", dds, False)],
+            ]
+        )
+    )
+
+    out = tmp_path / "out"
+    convert_paths([source / "MODEL.XMD"], out)
+    gltf = json.loads((out / "MODEL.gltf").read_text())
+    assert gltf["materials"][0]["name"] == "SHARED"
+    assert gltf["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["index"] == 0
+    assert (out / "SHARED.png").is_file()
+
+
+def test_read_xpc_material_names(tmp_path: Path) -> None:
+    path = tmp_path / "TEX.XPC"
+    path.write_bytes(
+        make_xpc_materials(
+            [
+                [("FIRST.DDS", make_dds(), False)],
+                [("SECOND.DDS", make_dds(), True), ("SECOND_N.DDS", make_dds(), True)],
+            ]
+        )
+    )
+    assert XPCArchive.read_material_names(path) == ["FIRST", "SECOND"]
 
 
 # -- CLI ------------------------------------------------------------------

@@ -14,6 +14,7 @@ from .archive import (
 )
 from .convert import (
     ConversionError,
+    MaterialSpec,
     convert_dds_to_png,
     convert_paths,
     convert_xmd_to_gltf,
@@ -48,6 +49,7 @@ __all__ = [
     "ArchiveFormatError",
     "ConversionError",
     "DPSerialArchive",
+    "MaterialSpec",
     "MeshData",
     "XMDBone",
     "XMDFormatError",

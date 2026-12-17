@@ -100,9 +100,12 @@ dptool convert model.XMD model.gltf
   meshes, normals, tangents, UVs, vertex colours, skins and skeletons.
 * Texture packages (`XPC2`) are decompressed to their DDS images and written as
   PNG files; loose DDS files convert to PNG too.
-* When an `XMD` has a sibling `XPC` with the same base name, its textures are
-  converted alongside the model and referenced from the generated materials
-  (`<material>.png`, `<material>_N.png`, `<material>_E.png`).
+* When an `XMD` has a companion `XPC`, its textures are converted and
+  referenced from the generated materials (`<material>.png`,
+  `<material>_N.png`, `<material>_S.png`, `<material>_E.png`). Companions are
+  found by matching path/name and material names, so shared and cross-archive
+  packages work too. When an `XPC` belongs to the conversion inputs, its PNGs
+  are written at its own output path and referenced with a relative URI.
 * Directory inputs are searched recursively and the output mirrors the input
   tree. Unsupported files inside a directory are ignored.
 
@@ -168,10 +171,11 @@ paths = convert_xpc_to_images(textures, "out/")   # writes PNG files
 | `XMDModel.from_file(path)` / `parse_xmd(data)` | Parse an `XMD`/`XZP1` model: materials, bones, shapes, bone palettes. |
 | `.mesh_data(shape)` | Decode a shape's vertices, normals, UVs, colours, skin weights and triangles. |
 | `XMDBone` | Bone name, parent, local matrix and inverse bind matrix. |
-| `XMDShape` | Shape name, material, palette index and buffer ranges. |
-| `XPCArchive(path)` / `parse_xpc(data)` | Parse an `XPC2` package; iterate `.resources` and `.read(resource)` for the decompressed bytes. |
+| `XMDShape` | Shape name, XPC material ID (`material_index`), palette index and buffer ranges. |
+| `XMDModel.material_index_for_id(id)` | Resolve an XPC material ID to an index in `material_names`. |
+| `XPCArchive(path)` / `parse_xpc(data)` | Parse an `XPC2` package; iterate `.resources` and `.read(resource)` for the decompressed bytes. Also exposes `material_count`, `slots_per_material`, `material_names` and `.material_resources(index)`; each resource records its `material_index` and `slot`. `XPCArchive.read_material_names(path)` reads only the material table. |
 | `decode_dds(data)` / `dds_to_png(data)` | Decode DDS bytes with Pillow and re-encode as PNG. |
-| `convert_xmd_to_gltf(...)` | Write a `.gltf` file from an `XMDModel`. |
+| `convert_xmd_to_gltf(...)` | Write a `.gltf` file from an `XMDModel`. Optionally takes `materials` (`MaterialSpec` list) and a `material_map` from XMD material IDs to glTF material indices. |
 | `convert_xpc_to_images(...)` | Write PNG files for every DDS resource in an `XPCArchive`. |
 | `convert_paths(inputs, output)` | High-level file/directory conversion used by `dptool convert`. |
 | `XMDFormatError`, `XPCFormatError`, `ConversionError` | Raised for malformed input or failed conversions. |
@@ -208,6 +212,46 @@ Notes:
   thing to implement. Sizes here are therefore stored == on-disk sizes.
 * `DPSerial.001` has 7535 entries, `.002` has 3019, `.003` has 3774 (14328
   total, ~2.2 GB).
+
+### XPC2 and XMD material notes
+
+`XPC2` resource definitions are grouped into material blocks rather than
+stored as one flat list:
+
+```
+header (40 bytes):
+  0x00  "XPC2"
+  0x08  uint16 resource count (non-empty resource entries)
+  0x0A  uint16 material count (material blocks)
+  0x0C  uint16 slots per material block (1, 4 or 5 in the shipped data)
+  0x20  uint32 definition table offset (normally 64)
+  0x24  uint32 resource data offset
+
+material block table:
+  material_count blocks, each slots_per_material records of:
+    16 bytes  resource name (DDS name, NUL padded)
+     4 bytes  uint32 data offset
+     4 bytes  uint32 compressed size
+     2 bytes  uint16 word bits
+     2 bytes  uint16 compression flag (zlib when non-zero)
+     4 bytes  flags
+```
+
+Each block is one material slot for the companion XMD. The resource data
+offset equals `definition_offset + material_count * slots_per_material * 32`.
+
+XMD shape records store a **material ID** (at shape offset `0x0E`, `0xFFFF`
+means unassigned) that indexes the companion XPC's material-block table — not
+the XMD's local material-name table. A model with its own XPC usually has
+contiguous IDs matching the local table, while shared-XPC models (mostly BG
+levels) use sparse IDs into the much larger XPC material table. The converter
+resolves companion XPCs by path/name and material-name overlap, then assigns
+textures per material ID and slot (0 diffuse, 1 normal, 2 specular, 3
+emissive). `XMDModel.material_index_for_id()` remains available to map an ID
+back to the local material-name list when the full table is not available.
+
+Legacy `XMD2` models use a 144-byte header, 64-byte shape records, and fixed
+point (`int16 / 32767`) normals and tangents.
 
 ## Tests
 
