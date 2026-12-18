@@ -81,6 +81,8 @@ class XMDShape:
     index_offset: int
     element_offset: int
     flags: int
+    #: Level-of-detail index (0-3) stored in the shape flags word.
+    lod: int = 0
 
     @property
     def palette_index(self) -> int:
@@ -300,6 +302,7 @@ def _parse_xmd(raw: bytes) -> XMDModel:
         raw_material = struct.unpack_from("<H", data, start + 14)[0]
         material_index = None if raw_material == 0xFFFF else raw_material
         _unknown0, primary_bone = struct.unpack_from("<hh", data, start + 16)
+        lod = (_u32(data, start + 20) >> 12) & 0x3
         center = struct.unpack_from("<3f", data, start + 24)
         half_extents = struct.unpack_from("<3f", data, start + 36)
         radius = struct.unpack_from("<f", data, start + 48)[0]
@@ -331,6 +334,7 @@ def _parse_xmd(raw: bytes) -> XMDModel:
                 index_offset=index_offset,
                 element_offset=element_offset,
                 flags=flags,
+                lod=lod,
             )
         )
 

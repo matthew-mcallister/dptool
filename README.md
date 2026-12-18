@@ -174,7 +174,7 @@ paths = convert_xpc_to_images(textures, "out/")   # writes PNG files
 | `XMDModel.from_file(path)` / `parse_xmd(data)` | Parse an `XMD`/`XZP1` model: materials, bones, shapes, bone palettes. |
 | `.mesh_data(shape)` | Decode a shape's vertices, normals, UVs, colours, skin weights and triangles. |
 | `XMDBone` | Bone name, parent, local matrix and inverse bind matrix. |
-| `XMDShape` | Shape name, XPC material ID (`material_index`), palette index and buffer ranges. |
+| `XMDShape` | Shape name, XPC material ID (`material_index`), palette index, LoD index (`lod`), and buffer ranges. |
 | `XMDModel.material_index_for_id(id)` | Resolve an XPC material ID to an index in `material_names`. |
 | `XPCArchive(path)` / `parse_xpc(data)` | Parse an `XPC1`/`XPC2` package; iterate `.resources` and `.read(resource)` for the decompressed bytes. Also exposes `material_count`, `slots_per_material`, `material_names` and `.material_resources(index)`; each resource records its `material_index` and `slot`. `XPCArchive.read_material_names(path)` reads only the material table. |
 | `decode_dds(data)` / `dds_to_png(data)` | Decode DDS bytes with Pillow and re-encode as PNG with LastPNG. |
