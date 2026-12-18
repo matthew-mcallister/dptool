@@ -273,7 +273,7 @@ class _BlenderFile:
             texture = self._image_node(
                 material, spec.emissive, "Emissive", (-520, -600)
             )
-            bsdf.inputs["Emission Strength"].default_value = 1.0
+            bsdf.inputs["Emission Strength"].default_value = 0.0
             links.new(texture.outputs["Color"], bsdf.inputs["Emission Color"])
 
         return material

@@ -263,7 +263,7 @@ def _build_materials(
             }
         if emissive:
             material.emissiveTexture = TextureInfo(index=texture_index(emissive))
-            material.emissiveFactor = [1.0, 1.0, 1.0]
+            material.emissiveFactor = [0.0, 0.0, 0.0]
         return material
 
     if material_specs is not None:

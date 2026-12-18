@@ -483,6 +483,7 @@ def test_xmd_gltf_links_textures(tmp_path: Path) -> None:
     assert material["pbrMetallicRoughness"]["baseColorTexture"]["index"] == 0
     assert material["normalTexture"]["index"] == 1
     assert material["emissiveTexture"]["index"] == 3
+    assert material["emissiveFactor"] == [0.0, 0.0, 0.0]
     specular = material["extensions"]["KHR_materials_specular"]
     assert specular["specularColorTexture"]["index"] == 2
 
@@ -662,7 +663,7 @@ def test_xmd_blend_links_textures(tmp_path: Path) -> None:
         for node in material.node_tree.nodes
         if node.type == "BSDF_PRINCIPLED"
     )
-    assert bsdf.inputs["Emission Strength"].default_value == 1.0
+    assert bsdf.inputs["Emission Strength"].default_value == 0.0
 
 
 def test_xmd_blend_references_missing_texture(
