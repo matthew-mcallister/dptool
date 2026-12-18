@@ -100,6 +100,8 @@ dptool convert model.XMD model.gltf
   meshes, normals, tangents, UVs, vertex colours, skins and skeletons. Every
   glTF mesh and mesh node records its LoD index in `extras.lod`, and mesh nodes
   are grouped under a `LOD0`, `LOD1`, ... node for each level.
+  `--output-format-model` chooses the model output format: `gltf` (default) or
+  `blend`. `blend` is not implemented yet and fails with an error.
 * Texture packages (`XPC1`/`XPC2`) are decompressed to their DDS images and
   written as PNG files; loose DDS files convert to PNG too.
 * When an `XMD` has a companion `XPC`, its textures are converted and
@@ -182,7 +184,7 @@ paths = convert_xpc_to_images(textures, "out/")   # writes PNG files
 | `decode_dds(data)` / `dds_to_png(data)` | Decode DDS bytes with Pillow and re-encode as PNG with LastPNG. |
 | `convert_xmd_to_gltf(...)` | Write a `.gltf` file from an `XMDModel`. Optionally takes `materials` (`MaterialSpec` list) and a `material_map` from XMD material IDs to glTF material indices. |
 | `convert_xpc_to_images(...)` | Write PNG files for every DDS resource in an `XPCArchive`. |
-| `convert_paths(inputs, output, *, on_file=None, jobs=None)` | High-level file/directory conversion used by `dptool convert`. |
+| `convert_paths(inputs, output, *, on_file=None, jobs=None, settings=None)` | High-level file/directory conversion used by `dptool convert`. `settings` is a `ConversionSettings` (`output_format_model=ModelOutputFormat.GLTF` or `BLEND`). |
 | `XMDFormatError`, `XPCFormatError`, `ConversionError` | Raised for malformed input or failed conversions. |
 
 Entries are validated while parsing: the name must be NUL-terminated, the

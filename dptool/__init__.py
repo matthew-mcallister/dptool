@@ -12,7 +12,12 @@ from .archive import (
     open_archive,
     open_archives,
 )
-from .convert import convert_paths, convert_xpc_to_images
+from .convert import (
+    ConversionSettings,
+    ModelOutputFormat,
+    convert_paths,
+    convert_xpc_to_images,
+)
 from .errors import ConversionError
 from .gltf import MaterialSpec, convert_xmd_to_gltf
 from .images import convert_dds_to_png, decode_dds, dds_to_png
@@ -42,9 +47,11 @@ __all__ = [
     "ArchiveEntry",
     "ArchiveFormatError",
     "ConversionError",
+    "ConversionSettings",
     "DPSerialArchive",
     "MaterialSpec",
     "MeshData",
+    "ModelOutputFormat",
     "XMDBone",
     "XMDFormatError",
     "XMDModel",

@@ -10,6 +10,7 @@ import os
 import re
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -20,9 +21,33 @@ from .xmd import XMDModel
 from .xpc import XPCArchive, XPCFormatError, XPCResource
 
 __all__ = [
+    "ConversionSettings",
+    "ModelOutputFormat",
     "convert_paths",
     "convert_xpc_to_images",
 ]
+
+
+class ModelOutputFormat(str, Enum):
+    """File format models are converted to."""
+
+    GLTF = "gltf"
+    BLEND = "blend"
+
+
+@dataclass(frozen=True)
+class ConversionSettings:
+    """Options controlling how converted assets are written."""
+
+    output_format_model: ModelOutputFormat = ModelOutputFormat.GLTF
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.output_format_model, ModelOutputFormat):
+            object.__setattr__(
+                self,
+                "output_format_model",
+                ModelOutputFormat(self.output_format_model),
+            )
 
 _XMD_MAGICS = (b"XMD2", b"XMD3", b"XZP1")
 _XPC_MAGICS = (b"XPC1", b"XPC2")
@@ -215,9 +240,11 @@ class _Converter:
         output_root: Path,
         submit: Callable[..., None],
         xpc_paths: Sequence[Path] = (),
+        settings: ConversionSettings | None = None,
     ) -> None:
         self.output_root = output_root
         self._submit = submit
+        self.settings = settings or ConversionSettings()
         self.written: list[Path] = []
         self._seen: set[Path] = set()
         self._xpc_meta: dict[Path, _XPCMetadata] = {}
@@ -402,6 +429,13 @@ class _Converter:
     def convert_xmd(
         self, source: Path, out_dir: Path, destination: Path | None = None
     ) -> Path:
+        if self.settings.output_format_model is ModelOutputFormat.BLEND:
+            raise NotImplementedError("blend model output is not implemented yet")
+        return self._convert_xmd_gltf(source, out_dir, destination)
+
+    def _convert_xmd_gltf(
+        self, source: Path, out_dir: Path, destination: Path | None = None
+    ) -> Path:
         model = XMDModel.from_file(source)
         target = destination or (out_dir / f"{source.stem}.gltf")
         textures: dict[str, str] = {}
@@ -558,19 +592,28 @@ class _TaskPool:
         self._pending.clear()
 
 
+_MODEL_SUFFIXES = {
+    ModelOutputFormat.GLTF: ".gltf",
+    ModelOutputFormat.BLEND: ".blend",
+}
+
+
 def convert_paths(
     inputs: Sequence[str | os.PathLike[str]],
     output: str | os.PathLike[str],
     *,
     on_file: Callable[[Path], None] | None = None,
     jobs: int | None = None,
+    settings: ConversionSettings | None = None,
 ) -> list[Path]:
     """Convert files or directories into ``output``.
 
-    Directories are processed recursively.  Models become ``.gltf`` files and
-    textures become PNG files; the output tree mirrors the input tree.
-    ``on_file`` is called with each output path as it is written.
+    Directories are processed recursively.  Models become ``.gltf`` files (or
+    the format chosen in ``settings``) and textures become PNG files; the
+    output tree mirrors the input tree.  ``on_file`` is called with each
+    output path as it is written.
     """
+    settings = settings or ConversionSettings()
     if jobs is None:
         workers = os.cpu_count() or 1
     elif jobs < 1:
@@ -608,7 +651,7 @@ def convert_paths(
         source = expanded_files[0][0]
         kind = _detect_kind(source)
         suffix = output_path.suffix.lower()
-        if kind == "xmd" and suffix == ".gltf":
+        if kind == "xmd" and suffix == _MODEL_SUFFIXES[settings.output_format_model]:
             single_file_output = output_path
         elif kind == "dds" and suffix == ".png":
             single_file_output = output_path
@@ -627,7 +670,9 @@ def convert_paths(
 
     with ProcessPoolExecutor(max_workers=workers) as executor:
         pool = _TaskPool(executor, max(4, workers * 2), on_done=report)
-        converter = _Converter(output_path, pool.submit, xpc_paths=xpc_paths)
+        converter = _Converter(
+            output_path, pool.submit, xpc_paths=xpc_paths, settings=settings
+        )
         try:
             if single_file_output is not None:
                 single_file_output.parent.mkdir(parents=True, exist_ok=True)

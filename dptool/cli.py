@@ -16,7 +16,7 @@ from .archive import (
     DPSerialArchive,
     open_archives,
 )
-from .convert import convert_paths
+from .convert import ConversionSettings, ModelOutputFormat, convert_paths
 from .errors import ConversionError
 from .xmd import XMDFormatError
 from .xpc import XPCFormatError
@@ -128,9 +128,9 @@ def _build_parsers() -> tuple[
         "convert",
         help="convert models and textures to standard formats",
         description=(
-            "Convert Deadly Premonition models (XMD) to glTF and textures "
-            "(XPC/DDS) to PNG.  Directories are searched recursively and the "
-            "output tree mirrors the input tree."
+            "Convert Deadly Premonition models (XMD) to glTF or blend and "
+            "textures (XPC/DDS) to PNG.  Directories are searched recursively "
+            "and the output tree mirrors the input tree."
         ),
         epilog=(
             "examples:\n"
@@ -152,6 +152,15 @@ def _build_parsers() -> tuple[
         "output",
         metavar="OUTPUT",
         help="output directory (or .gltf/.png destination for a single file)",
+    )
+    converting.add_argument(
+        "--output-format-model",
+        choices=[fmt.value for fmt in ModelOutputFormat],
+        default=ModelOutputFormat.GLTF.value,
+        metavar="FORMAT",
+        help=(
+            "output format for models: gltf (default) or blend"
+        ),
     )
     converting.add_argument(
         "--jobs",
@@ -282,7 +291,13 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             print(display(path), flush=True)
 
     written = convert_paths(
-        args.inputs, args.output, on_file=report, jobs=args.jobs
+        args.inputs,
+        args.output,
+        on_file=report,
+        jobs=args.jobs,
+        settings=ConversionSettings(
+            output_format_model=args.output_format_model
+        ),
     )
     if not args.quiet:
         noun = "file" if len(written) == 1 else "files"
@@ -315,6 +330,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         XPCFormatError,
         ConversionError,
         OSError,
+        NotImplementedError,
     ) as exc:
         print(f"dptool: error: {exc}", file=sys.stderr)
         return 1

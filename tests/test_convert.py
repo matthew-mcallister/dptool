@@ -14,6 +14,8 @@ from PIL import Image
 
 from dptool import (
     ConversionError,
+    ConversionSettings,
+    ModelOutputFormat,
     XMDFormatError,
     XMDModel,
     XPCArchive,
@@ -630,6 +632,36 @@ def test_convert_paths_model_with_sibling_textures(tmp_path: Path) -> None:
     assert specular["specularColorTexture"]["index"] == 2
 
 
+def test_convert_paths_model_output_format_gltf(tmp_path: Path) -> None:
+    xmd = tmp_path / "MODEL.XMD"
+    xmd.write_bytes(make_xmd())
+    out = tmp_path / "out"
+    written = convert_paths(
+        [xmd], out, settings=ConversionSettings(output_format_model="gltf")
+    )
+    assert [path.name for path in written] == ["MODEL.gltf"]
+    assert (out / "MODEL.gltf").is_file()
+
+
+def test_convert_paths_model_output_format_blend_not_implemented(
+    tmp_path: Path,
+) -> None:
+    xmd = tmp_path / "MODEL.XMD"
+    xmd.write_bytes(make_xmd())
+    out = tmp_path / "out"
+    with pytest.raises(NotImplementedError):
+        convert_paths(
+            [xmd], out, settings=ConversionSettings(output_format_model="blend")
+        )
+
+
+def test_convert_settings_rejects_unknown_model_format() -> None:
+    assert ConversionSettings().output_format_model is ModelOutputFormat.GLTF
+    assert ConversionSettings("blend").output_format_model is ModelOutputFormat.BLEND
+    with pytest.raises(ValueError):
+        ConversionSettings(output_format_model="obj")
+
+
 def test_convert_paths_jobs(tmp_path: Path) -> None:
     source = tmp_path / "src"
     source.mkdir()
@@ -887,6 +919,23 @@ def test_cli_convert_flag_placement(
     assert capsys.readouterr().out == ""
     assert (out / "FIRST.gltf").is_file()
     assert (out / "SECOND.gltf").is_file()
+
+
+def test_cli_convert_output_format_model(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    xmd = tmp_path / "MODEL.XMD"
+    xmd.write_bytes(make_xmd())
+    out = tmp_path / "out"
+    assert main(["convert", str(xmd), str(out), "--output-format-model", "gltf"]) == 0
+    assert (out / "MODEL.gltf").is_file()
+    capsys.readouterr()
+
+    assert main(["convert", str(xmd), str(out), "--output-format-model", "blend"]) == 1
+    assert "blend" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit):
+        main(["convert", str(xmd), str(out), "--output-format-model", "obj"])
 
 
 def test_cli_convert_jobs(
