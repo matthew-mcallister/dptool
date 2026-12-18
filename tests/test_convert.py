@@ -160,6 +160,7 @@ def make_xmd(
     material_names: list[str] | None = None,
     shape_name: str = "TRI",
     material_id: int = 0,
+    lods: list[int] | None = None,
 ) -> bytes:
     names = material_names if material_names is not None else [material_name]
     element_stride = {"half20": 20, "float24": 24, "float20": 20}[layout]
@@ -226,11 +227,16 @@ def make_xmd(
         bones += struct.pack("<16f", *local)
         bones += struct.pack("<16f", *inverse)
 
-    shape = bytearray(80)
-    shape[0:14] = _pack_name(shape_name, 14)
-    struct.pack_into("<HhhI", shape, 14, material_id, -1, 1, 0)
-    struct.pack_into("<7f", shape, 24, 0.5, 0.5, 0.0, 0.5, 0.5, 0.0, 1.0)
-    struct.pack_into("<5I", shape, 52, 4, 4, 0, 0, 0x100)
+    lod_values = lods if lods is not None else [0]
+    shape_table = bytearray()
+    for index, lod in enumerate(lod_values):
+        shape = bytearray(80)
+        name = shape_name if len(lod_values) == 1 else f"{shape_name}{index}"
+        shape[0:14] = _pack_name(name, 14)
+        struct.pack_into("<HhhI", shape, 14, material_id, -1, 1, lod << 12)
+        struct.pack_into("<7f", shape, 24, 0.5, 0.5, 0.0, 0.5, 0.5, 0.0, 1.0)
+        struct.pack_into("<5I", shape, 52, 4, 4, 0, 0, 0x100)
+        shape_table += shape
 
     palette = bytearray(80)
     struct.pack_into("<HH", palette, 0, 0, 2)
@@ -241,7 +247,7 @@ def make_xmd(
     sections = [
         materials,
         bytes(bones),
-        bytes(shape),
+        bytes(shape_table),
         bytes(palette),
         indices,
         bytes(element),
@@ -267,7 +273,7 @@ def make_xmd(
     struct.pack_into("<II", header, 4, cursor, 4)
     struct.pack_into("<I", header, 12, 4)
     struct.pack_into("<HH", header, 40, len(names), 2)
-    struct.pack_into("<I", header, 44, 1)
+    struct.pack_into("<I", header, 44, len(lod_values))
     header[52] = 0 if layout == "float20" else 1
     header[57] = element_stride
     header[58] = 12
@@ -425,6 +431,25 @@ def test_convert_xmd_to_gltf(tmp_path: Path) -> None:
     start = position_view["byteOffset"]
     positions = struct.unpack_from("<12f", buffer, start)
     assert positions[:3] == (0.0, 0.0, 0.0)
+
+
+def test_xmd_gltf_records_and_groups_lods(tmp_path: Path) -> None:
+    model = parse_xmd(make_xmd(lods=[0, 2, 1, 0]))
+    assert [shape.lod for shape in model.shapes] == [0, 2, 1, 0]
+    output = tmp_path / "model.gltf"
+    convert_xmd_to_gltf(model, output)
+
+    data = json.loads(output.read_text())
+    assert [mesh["extras"]["lod"] for mesh in data["meshes"]] == [0, 2, 1, 0]
+    mesh_nodes = data["nodes"][2:6]
+    assert [node["name"] for node in mesh_nodes] == ["TRI0", "TRI1", "TRI2", "TRI3"]
+    assert [node["extras"]["lod"] for node in mesh_nodes] == [0, 2, 1, 0]
+
+    groups = data["nodes"][6:]
+    assert [group["name"] for group in groups] == ["LOD0", "LOD1", "LOD2"]
+    assert [group["extras"]["lod"] for group in groups] == [0, 1, 2]
+    assert [group["children"] for group in groups] == [[2, 5], [4], [3]]
+    assert data["scenes"][0]["nodes"] == [0, 6, 7, 8]
 
 
 def test_xmd_gltf_links_textures(tmp_path: Path) -> None:

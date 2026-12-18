@@ -97,7 +97,9 @@ dptool convert model.XMD model.gltf
 ```
 
 * Models (`XMD`, including `XZP1`-compressed files) become `.gltf` files with
-  meshes, normals, tangents, UVs, vertex colours, skins and skeletons.
+  meshes, normals, tangents, UVs, vertex colours, skins and skeletons. Every
+  glTF mesh and mesh node records its LoD index in `extras.lod`, and mesh nodes
+  are grouped under a `LOD0`, `LOD1`, ... node for each level.
 * Texture packages (`XPC1`/`XPC2`) are decompressed to their DDS images and
   written as PNG files; loose DDS files convert to PNG too.
 * When an `XMD` has a companion `XPC`, its textures are converted and

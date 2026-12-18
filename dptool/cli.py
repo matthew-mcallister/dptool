@@ -16,7 +16,8 @@ from .archive import (
     DPSerialArchive,
     open_archives,
 )
-from .convert import ConversionError, convert_paths
+from .convert import convert_paths
+from .errors import ConversionError
 from .xmd import XMDFormatError
 from .xpc import XPCFormatError
 

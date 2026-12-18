@@ -12,16 +12,10 @@ from .archive import (
     open_archive,
     open_archives,
 )
-from .convert import (
-    ConversionError,
-    MaterialSpec,
-    convert_dds_to_png,
-    convert_paths,
-    convert_xmd_to_gltf,
-    convert_xpc_to_images,
-    decode_dds,
-    dds_to_png,
-)
+from .convert import convert_paths, convert_xpc_to_images
+from .errors import ConversionError
+from .gltf import MaterialSpec, convert_xmd_to_gltf
+from .images import convert_dds_to_png, decode_dds, dds_to_png
 from .xmd import (
     MeshData,
     XMDBone,
