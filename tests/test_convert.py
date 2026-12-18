@@ -16,6 +16,7 @@ from dptool import (
     ConversionError,
     ConversionSettings,
     ModelOutputFormat,
+    XMDBone,
     XMDFormatError,
     XMDModel,
     XPCArchive,
@@ -550,6 +551,16 @@ def test_convert_xmd_to_blend_geometry_and_armature(tmp_path: Path) -> None:
         0.0,
         0.2,
     )
+    assert tuple(round(v, 4) for v in bones["M_ROOT"].tail_local) == (
+        0.0,
+        0.0,
+        0.2,
+    )
+    assert tuple(round(v, 4) for v in bones["M_CHILD"].tail_local) == (
+        0.0,
+        0.0,
+        0.4,
+    )
 
     groups = {group.index: group.name for group in obj.vertex_groups}
     weights = {
@@ -566,6 +577,81 @@ def test_convert_xmd_to_blend_geometry_and_armature(tmp_path: Path) -> None:
     modifier = obj.modifiers[0]
     assert modifier.type == "ARMATURE"
     assert modifier.object is armature
+
+
+def _bone_matrix(x: float, y: float, z: float) -> tuple[float, ...]:
+    return (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        x, y, z, 1.0,
+    )
+
+
+def test_xmd_blend_bone_tail_at_children(tmp_path: Path) -> None:
+    identity = _bone_matrix(0.0, 0.0, 0.0)
+    model = XMDModel(
+        size=0,
+        total_index_count=0,
+        total_element_count=0,
+        element_stride=20,
+        normal_skin_stride=12,
+        vertex_layout="float20",
+        material_names=[],
+        bones=[
+            XMDBone("ROOT", None, identity, identity),
+            XMDBone("A", 0, _bone_matrix(0.0, 1.0, 0.0), identity),
+            XMDBone("B", 0, _bone_matrix(1.0, 2.0, 0.0), identity),
+        ],
+        shapes=[],
+        bone_palettes=[],
+    )
+    output = tmp_path / "model.blend"
+    convert_xmd_to_blend(model, output)
+
+    bpy = _open_blend(output)
+    bones = bpy.data.objects["skeleton"].data.bones
+    assert tuple(round(v, 4) for v in bones["ROOT"].tail_local) == (
+        0.05,
+        0.0,
+        0.15,
+    )
+    assert tuple(round(v, 4) for v in bones["A"].head_local) == (0.0, 0.0, 0.1)
+    assert tuple(round(v, 4) for v in bones["B"].head_local) == (0.1, 0.0, 0.2)
+
+
+def test_xmd_blend_leaf_bone_follows_parent_direction(tmp_path: Path) -> None:
+    identity = _bone_matrix(0.0, 0.0, 0.0)
+    model = XMDModel(
+        size=0,
+        total_index_count=0,
+        total_element_count=0,
+        element_stride=20,
+        normal_skin_stride=12,
+        vertex_layout="float20",
+        material_names=[],
+        bones=[
+            XMDBone("ROOT", None, identity, identity),
+            XMDBone("LEAF", 0, _bone_matrix(1.0, 0.0, 0.0), identity),
+        ],
+        shapes=[],
+        bone_palettes=[],
+    )
+    output = tmp_path / "model.blend"
+    convert_xmd_to_blend(model, output)
+
+    bpy = _open_blend(output)
+    bones = bpy.data.objects["skeleton"].data.bones
+    assert tuple(round(v, 4) for v in bones["ROOT"].tail_local) == (
+        0.1,
+        0.0,
+        0.0,
+    )
+    assert tuple(round(v, 4) for v in bones["LEAF"].tail_local) == (
+        0.2,
+        0.0,
+        0.0,
+    )
 
 
 def test_xmd_blend_groups_lods_into_collections(tmp_path: Path) -> None:

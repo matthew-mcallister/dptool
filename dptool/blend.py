@@ -142,6 +142,63 @@ def _bone_lengths(model: XMDModel) -> list[float]:
     return [resolve(index) for index in range(count)]
 
 
+def _bone_segments(
+    model: XMDModel,
+    matrices: Sequence[np.ndarray],
+    lengths: Sequence[float],
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Return each bone's head and tail in world space.
+
+    A bone points at its child's head, or the average of its children's heads
+    when it has several.  Leaf bones continue in their parent's direction, and
+    root leaves keep the glTF-style display direction.
+    """
+    count = len(model.bones)
+    children: list[list[int]] = [[] for _ in range(count)]
+    for index, bone in enumerate(model.bones):
+        if bone.parent is not None:
+            children[bone.parent].append(index)
+
+    segments: list[tuple[np.ndarray, np.ndarray] | None] = [None] * count
+
+    def resolve(index: int, seen: set[int]) -> tuple[np.ndarray, np.ndarray]:
+        segment = segments[index]
+        if segment is not None:
+            return segment
+        if index in seen:
+            raise ValueError(f"cyclic bone hierarchy at bone {index}")
+        seen.add(index)
+
+        matrix = matrices[index]
+        head = matrix[:3, 3]
+        offsets = [
+            matrices[child][:3, 3] - head for child in children[index]
+        ]
+        offsets = [
+            offset
+            for offset in offsets
+            if float(np.linalg.norm(offset)) > _MIN_BONE_LENGTH
+        ]
+        if offsets:
+            tail = head + np.mean(offsets, axis=0)
+        else:
+            direction = matrix[:3, 1]
+            parent = model.bones[index].parent
+            if parent is not None:
+                parent_head, parent_tail = resolve(parent, seen)
+                parent_direction = parent_tail - parent_head
+                parent_length = float(np.linalg.norm(parent_direction))
+                if parent_length > _MIN_BONE_LENGTH:
+                    direction = parent_direction / parent_length
+            tail = head + direction * lengths[index]
+
+        segment = (head, tail)
+        segments[index] = segment
+        return segment
+
+    return [resolve(index, set()) for index in range(count)]
+
+
 def _material_specs(
     model: XMDModel,
     textures: Mapping[str, str] | None,
@@ -300,6 +357,7 @@ class _BlenderFile:
 
         matrices = _global_bone_matrices(model)
         lengths = _bone_lengths(model)
+        segments = _bone_segments(model, matrices, lengths)
 
         bpy.context.view_layer.objects.active = armature_object
         bpy.ops.object.mode_set(mode="EDIT")
@@ -307,10 +365,9 @@ class _BlenderFile:
             edit_bone = armature.edit_bones.new(bone_names[index])
             edit_bone.use_connect = False
             matrix = matrices[index]
-            head = Vector(matrix[:3, 3])
-            edit_bone.head = head
-            edit_bone.tail = head + Vector(matrix[:3, 1])
-            edit_bone.length = lengths[index]
+            head, tail = segments[index]
+            edit_bone.head = Vector(head)
+            edit_bone.tail = Vector(tail)
             edit_bone.align_roll(Vector(matrix[:3, 2]))
         for index, bone in enumerate(model.bones):
             if bone.parent is None:
