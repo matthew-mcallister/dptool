@@ -4,7 +4,7 @@ JOBS ?=
 .PHONY: convert test
 
 convert:
-	dptool convert $(FLINK) $(FLINK) $(if $(JOBS),--jobs $(JOBS),)
+	dptool convert --output-format-model blend $(FLINK) $(FLINK) $(if $(JOBS),--jobs $(JOBS),)
 
 test:
 	python -m pytest

@@ -12,6 +12,7 @@ from .archive import (
     open_archive,
     open_archives,
 )
+from .blend import convert_xmd_to_blend
 from .convert import (
     ConversionSettings,
     ModelOutputFormat,
@@ -61,6 +62,7 @@ __all__ = [
     "XPCResource",
     "convert_dds_to_png",
     "convert_paths",
+    "convert_xmd_to_blend",
     "convert_xmd_to_gltf",
     "convert_xpc_to_images",
     "decode_dds",

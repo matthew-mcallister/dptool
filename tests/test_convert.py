@@ -21,6 +21,7 @@ from dptool import (
     XPCArchive,
     XPCFormatError,
     convert_paths,
+    convert_xmd_to_blend,
     convert_xmd_to_gltf,
     convert_xpc_to_images,
     decode_dds,
@@ -485,6 +486,177 @@ def test_xmd_gltf_links_textures(tmp_path: Path) -> None:
     assert specular["specularColorTexture"]["index"] == 2
 
 
+# -- blend ----------------------------------------------------------------
+
+
+def _open_blend(path: Path):
+    bpy = pytest.importorskip("bpy")
+    bpy.ops.wm.open_mainfile(filepath=str(path))
+    return bpy
+
+
+def _write_png(path: Path, color=(255, 0, 0, 255)) -> None:
+    Image.new("RGBA", (2, 2), color).save(path)
+
+
+def test_convert_xmd_to_blend_geometry_and_armature(tmp_path: Path) -> None:
+    model = parse_xmd(make_xmd())
+    output = tmp_path / "model.blend"
+    convert_xmd_to_blend(model, output)
+    assert output.is_file()
+
+    bpy = _open_blend(output)
+    assert sorted(bpy.data.collections.keys()) == ["LOD0"]
+
+    obj = bpy.data.objects["TRI"]
+    assert [collection.name for collection in obj.users_collection] == ["LOD0"]
+    mesh = obj.data
+    assert len(mesh.vertices) == 4
+    assert [tuple(polygon.vertices) for polygon in mesh.polygons] == [
+        (0, 1, 2),
+        (2, 1, 3),
+    ]
+    # Y-up game coordinates become Z-up Blender coordinates.
+    assert [tuple(round(v, 4) for v in vert.co) for vert in mesh.vertices] == [
+        (0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0),
+        (0.0, 0.0, 1.0),
+        (1.0, 0.0, 1.0),
+    ]
+    uvs = [tuple(round(v, 4) for v in data.uv) for data in mesh.uv_layers[0].data]
+    assert uvs == [
+        (0.0, 1.0),
+        (1.0, 1.0),
+        (0.0, 0.0),
+        (0.0, 0.0),
+        (1.0, 1.0),
+        (1.0, 0.0),
+    ]
+    assert mesh.has_custom_normals
+    for corner in mesh.corner_normals:
+        assert tuple(round(v, 4) for v in corner.vector) == (0.0, -1.0, 0.0)
+    assert [material.name for material in mesh.materials] == ["MAT"]
+
+    armature = bpy.data.objects["skeleton"]
+    assert armature.type == "ARMATURE"
+    bones = armature.data.bones
+    assert [bone.name for bone in bones] == ["M_ROOT", "M_CHILD"]
+    assert bones["M_ROOT"].parent is None
+    assert bones["M_CHILD"].parent.name == "M_ROOT"
+    assert tuple(round(v, 4) for v in bones["M_CHILD"].head_local) == (
+        0.0,
+        0.0,
+        2.0,
+    )
+
+    groups = {group.index: group.name for group in obj.vertex_groups}
+    weights = {
+        (vertex.index, groups[group.group]): round(group.weight, 4)
+        for vertex in mesh.vertices
+        for group in vertex.groups
+    }
+    assert weights == {
+        (0, "M_CHILD"): 1.0,
+        (1, "M_ROOT"): 1.0,
+        (2, "M_ROOT"): 1.0,
+        (3, "M_CHILD"): 1.0,
+    }
+    modifier = obj.modifiers[0]
+    assert modifier.type == "ARMATURE"
+    assert modifier.object is armature
+
+
+def test_xmd_blend_groups_lods_into_collections(tmp_path: Path) -> None:
+    model = parse_xmd(make_xmd(lods=[0, 2, 1, 0]))
+    output = tmp_path / "model.blend"
+    convert_xmd_to_blend(model, output)
+
+    bpy = _open_blend(output)
+    collections = {
+        collection.name: sorted(obj.name for obj in collection.objects)
+        for collection in bpy.data.collections
+    }
+    assert collections == {
+        "LOD0": ["TRI0", "TRI3"],
+        "LOD1": ["TRI2"],
+        "LOD2": ["TRI1"],
+    }
+
+
+def test_xmd_blend_links_textures(tmp_path: Path) -> None:
+    for name in ("mat", "mat_n", "mat_s", "mat_e"):
+        _write_png(tmp_path / f"{name}.png")
+    model = parse_xmd(make_xmd())
+    output = tmp_path / "model.blend"
+    convert_xmd_to_blend(
+        model,
+        output,
+        textures={
+            "MAT": "mat.png",
+            "MAT_N": "mat_n.png",
+            "MAT_S": "mat_s.png",
+            "MAT_E": "mat_e.png",
+        },
+    )
+
+    bpy = _open_blend(output)
+    material = bpy.data.materials["MAT"]
+    assert material.use_backface_culling
+    if hasattr(material, "surface_render_method"):
+        assert material.surface_render_method == "BLENDED"
+    nodes = {
+        node.label: node
+        for node in material.node_tree.nodes
+        if node.type == "TEX_IMAGE"
+    }
+    assert set(nodes) == {"Base Color", "Normal", "Specular", "Emissive"}
+    assert nodes["Base Color"].image.filepath == "//mat.png"
+    assert nodes["Base Color"].image.colorspace_settings.name == "sRGB"
+    assert nodes["Normal"].image.filepath == "//mat_n.png"
+    assert nodes["Normal"].image.colorspace_settings.name == "Non-Color"
+    assert nodes["Specular"].image.filepath == "//mat_s.png"
+    assert nodes["Emissive"].image.filepath == "//mat_e.png"
+
+    links = {
+        (link.from_node.type, link.from_socket.name, link.to_socket.name)
+        for link in material.node_tree.links
+    }
+    assert ("TEX_IMAGE", "Color", "Base Color") in links
+    assert ("TEX_IMAGE", "Alpha", "Alpha") in links
+    assert ("TEX_IMAGE", "Color", "Color") in links
+    assert ("NORMAL_MAP", "Normal", "Normal") in links
+    assert ("TEX_IMAGE", "Color", "Specular Tint") in links
+    assert ("TEX_IMAGE", "Color", "Emission Color") in links
+    bsdf = next(
+        node
+        for node in material.node_tree.nodes
+        if node.type == "BSDF_PRINCIPLED"
+    )
+    assert bsdf.inputs["Emission Strength"].default_value == 1.0
+
+
+def test_xmd_blend_references_missing_texture(tmp_path: Path) -> None:
+    model = parse_xmd(make_xmd())
+    output = tmp_path / "model.blend"
+    convert_xmd_to_blend(model, output, textures={"MAT": "mat.png"})
+
+    bpy = _open_blend(output)
+    material = bpy.data.materials["MAT"]
+    node = next(
+        node for node in material.node_tree.nodes if node.type == "TEX_IMAGE"
+    )
+    assert node.image.filepath == "//mat.png"
+
+    _write_png(tmp_path / "mat.png")
+    bpy.ops.wm.open_mainfile(filepath=str(output))
+    material = bpy.data.materials["MAT"]
+    node = next(
+        node for node in material.node_tree.nodes if node.type == "TEX_IMAGE"
+    )
+    assert tuple(node.image.size) == (2, 2)
+    assert node.image.has_data
+
+
 # -- XPC / DDS ------------------------------------------------------------
 
 
@@ -643,16 +815,58 @@ def test_convert_paths_model_output_format_gltf(tmp_path: Path) -> None:
     assert (out / "MODEL.gltf").is_file()
 
 
-def test_convert_paths_model_output_format_blend_not_implemented(
-    tmp_path: Path,
-) -> None:
+def test_convert_paths_model_output_format_blend(tmp_path: Path) -> None:
+    pytest.importorskip("bpy")
     xmd = tmp_path / "MODEL.XMD"
     xmd.write_bytes(make_xmd())
     out = tmp_path / "out"
-    with pytest.raises(NotImplementedError):
-        convert_paths(
-            [xmd], out, settings=ConversionSettings(output_format_model="blend")
+    written = convert_paths(
+        [xmd], out, settings=ConversionSettings(output_format_model="blend")
+    )
+    assert [path.name for path in written] == ["MODEL.blend"]
+    assert (out / "MODEL.blend").is_file()
+
+
+def test_convert_paths_blend_with_sibling_textures(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "MODEL.XMD").write_bytes(make_xmd(compressed=True, material_name="MAT"))
+    (source / "MODEL.XPC").write_bytes(
+        make_xpc(
+            [
+                ("MAT.DDS", make_dds(), True),
+                ("MAT_N.DDS", make_dds(), True),
+                ("MAT_S.DDS", make_dds(), True),
+            ]
         )
+    )
+
+    out = tmp_path / "out"
+    written = convert_paths(
+        [source / "MODEL.XMD"],
+        out,
+        settings=ConversionSettings(output_format_model="blend"),
+    )
+    assert sorted(path.name for path in written) == [
+        "MAT.png",
+        "MAT_N.png",
+        "MAT_S.png",
+        "MODEL.blend",
+    ]
+
+    bpy = _open_blend(out / "MODEL.blend")
+    assert sorted(obj.name for obj in bpy.data.objects) == ["TRI", "skeleton"]
+    material = bpy.data.materials["MAT"]
+    nodes = {
+        node.label: node
+        for node in material.node_tree.nodes
+        if node.type == "TEX_IMAGE"
+    }
+    assert set(nodes) == {"Base Color", "Normal", "Specular"}
+    assert nodes["Base Color"].image.filepath == "//MAT.png"
+    assert tuple(nodes["Base Color"].image.size) == (2, 2)
+    assert nodes["Normal"].image.filepath == "//MAT_N.png"
+    assert nodes["Specular"].image.filepath == "//MAT_S.png"
 
 
 def test_convert_settings_rejects_unknown_model_format() -> None:
@@ -931,8 +1145,8 @@ def test_cli_convert_output_format_model(
     assert (out / "MODEL.gltf").is_file()
     capsys.readouterr()
 
-    assert main(["convert", str(xmd), str(out), "--output-format-model", "blend"]) == 1
-    assert "blend" in capsys.readouterr().err
+    assert main(["convert", str(xmd), str(out), "--output-format-model", "blend"]) == 0
+    assert (out / "MODEL.blend").is_file()
 
     with pytest.raises(SystemExit):
         main(["convert", str(xmd), str(out), "--output-format-model", "obj"])

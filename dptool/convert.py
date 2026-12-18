@@ -1,7 +1,7 @@
 """Discover and schedule conversion of Deadly Premonition assets.
 
-Models (``XMD``/``XZP1``) are exported as ``.gltf`` files, and texture packages
-(``XPC1``/``XPC2``) or loose DDS files become PNG images.
+Models (``XMD``/``XZP1``) are exported as ``.gltf`` or ``.blend`` files, and
+texture packages (``XPC1``/``XPC2``) or loose DDS files become PNG images.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Sequence
 
+from .blend import convert_xmd_to_blend
 from .errors import ConversionError
 from .gltf import MaterialSpec, convert_xmd_to_gltf
 from .images import DDS_MAGIC, convert_dds_to_png, dds_to_png
@@ -430,14 +431,23 @@ class _Converter:
         self, source: Path, out_dir: Path, destination: Path | None = None
     ) -> Path:
         if self.settings.output_format_model is ModelOutputFormat.BLEND:
-            raise NotImplementedError("blend model output is not implemented yet")
-        return self._convert_xmd_gltf(source, out_dir, destination)
+            return self._convert_xmd_model(
+                source, out_dir, destination, ".blend", convert_xmd_to_blend
+            )
+        return self._convert_xmd_model(
+            source, out_dir, destination, ".gltf", convert_xmd_to_gltf
+        )
 
-    def _convert_xmd_gltf(
-        self, source: Path, out_dir: Path, destination: Path | None = None
+    def _convert_xmd_model(
+        self,
+        source: Path,
+        out_dir: Path,
+        destination: Path | None,
+        suffix: str,
+        converter: Callable[..., Path],
     ) -> Path:
         model = XMDModel.from_file(source)
-        target = destination or (out_dir / f"{source.stem}.gltf")
+        target = destination or (out_dir / f"{source.stem}{suffix}")
         textures: dict[str, str] = {}
         material_specs: Sequence[MaterialSpec] | None = None
         material_map: dict[int, int] | None = None
@@ -516,7 +526,7 @@ class _Converter:
 
         target.parent.mkdir(parents=True, exist_ok=True)
         self._submit(
-            convert_xmd_to_gltf,
+            converter,
             source,
             target,
             textures=textures or None,
