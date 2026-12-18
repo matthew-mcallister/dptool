@@ -36,9 +36,16 @@ def _quat3_channel(values: list[tuple[int, int, int]]) -> bytes:
     return _padded(_channel_header(len(values), 1, 0), payload)
 
 
-def _quat4_channel(values: list[tuple[int, int, int, int]]) -> bytes:
-    payload = b"".join(struct.pack("<4h", *value) for value in values)
-    return _padded(_channel_header(len(values), 3, 0), payload)
+def _quat_packed_channel(values: list[tuple[float, float, float]]) -> bytes:
+    payload = bytearray()
+    for x, y, z in values:
+        fx = round((x + 1.0) * 1048575.0)
+        fy = round((y + 1.0) * 1048575.0)
+        fz = round((z + 1.0) * 1048575.0)
+        u0 = fx | ((fy & 0x3FF) << 21) | (((fy >> 10) & 1) << 31)
+        u1 = ((fy >> 10) & 0x7FF) | (fz << 11)
+        payload += struct.pack("<II", u0, u1)
+    return _padded(_channel_header(len(values), 3, 0), bytes(payload))
 
 
 def _missing_channel(fmt: int) -> bytes:
@@ -131,7 +138,7 @@ def _make_xca(
 def test_parse_xam_decodes_tracks_and_channels() -> None:
     root_track = _track(
         _no_scale_channel(),
-        _quat4_channel([(0, 0, 0, 32767), (23170, 0, 0, 23170)]),
+        _quat_packed_channel([(0.0, 0.0, 0.0), (0.7071068, 0.0, 0.0)]),
         _vec3_channel([(0.0, 0.0, 0.0), (1.5, -2.0, 3.25)]),
     )
     child_track = _track(

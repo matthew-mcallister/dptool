@@ -40,11 +40,14 @@ padded to a 4-byte boundary:
 
 * ``format 0``: three float32 values (vec3 for scale/translation)
 * ``format 1``: three int16 values, a quaternion x/y/z divided by 32767
-* ``format 3``: four int16 values, a quaternion x/y/z/w divided by 32767
+* ``format 3``: three 21-bit unsigned fixed-point values packed into two
+  little-endian uint32 words, representing a quaternion x/y/z
 
 Format 1 omits the quaternion w component; this parser reconstructs a
-non-negative w from the unit-length constraint.  A channel with ``count == 0``
-and ``flags == 1`` has no data.  The bytes ``00 00 00 02`` appear in the scale
+non-negative w from the unit-length constraint.  Format 3 likewise omits w.
+Its three fields are offset-binary: ``0xFFFFF`` is zero and ``0x1FFFFE`` is one,
+with a full scale of ``1048575``.  A channel with ``count == 0`` and
+``flags == 1`` has no data.  The bytes ``00 00 00 02`` appear in the scale
 slot when a node has no scale channel; they decode as count 0, format 0,
 flags 2.
 """
@@ -76,6 +79,9 @@ _BLOCK_MAGIC = b"XZP1"
 _BLOCK_HEADER_SIZE = 16
 _NAME_ENCODING = "cp932"
 _QUATERNION_SCALE = 32767.0
+_PACKED_QUATERNION_MASK = 0x1FFFFF
+_PACKED_QUATERNION_BIAS = 0xFFFFF
+_PACKED_QUATERNION_SCALE = 1048575.0
 
 #: Format width in bytes and whether the values represent a vec3 or quaternion.
 _CHANNEL_FORMATS: dict[int, tuple[int, int]] = {
@@ -103,7 +109,7 @@ class XAMChannel:
     """One uniformly sampled transform channel."""
 
     count: int
-    #: Stored channel format: 0 = vec3, 1 = xyz quaternion, 3 = xyzw quaternion.
+    #: Stored channel format: 0 = vec3, 1 = xyz quaternion, 3 = packed xyz quaternion.
     format: int
     flags: int
     #: Decoded float32 values.  Shape is ``(count, 3)`` for vec3 channels and
@@ -225,13 +231,33 @@ def _decode_channel_values(
         w = np.sqrt(np.maximum(0.0, 1.0 - np.sum(raw * raw, axis=1)))
         return np.column_stack((raw, w)).astype(np.float32)
 
-    raw = (
-        np.frombuffer(data, dtype="<i2", count=count * 4, offset=offset)
-        .reshape(count, 4)
-        .astype(np.float32)
-        / _QUATERNION_SCALE
-    )
-    return raw
+    if channel_format == 3:
+        words = (
+            np.frombuffer(data, dtype="<u4", count=count * 2, offset=offset)
+            .reshape(count, 2)
+            .astype(np.uint64)
+        )
+        u0 = words[:, 0]
+        u1 = words[:, 1]
+        # The engine extracts the middle field with
+        #   (u0 >> 21) | (u1 << 10)
+        # The shifted values overlap at bit 10; stored data duplicates that
+        # boundary bit in u0 bit 31 and u1 bit 0, so the OR is lossless.
+        fx = (u0 & _PACKED_QUATERNION_MASK).astype(np.int64)
+        fy = (
+            ((u0 >> np.uint64(21)) | (u1 << np.uint64(10)))
+            & _PACKED_QUATERNION_MASK
+        ).astype(np.int64)
+        fz = ((u1 >> np.uint64(11)) & _PACKED_QUATERNION_MASK).astype(np.int64)
+        xyz = (
+            np.stack((fx, fy, fz), axis=1) - _PACKED_QUATERNION_BIAS
+        ) / _PACKED_QUATERNION_SCALE
+        # The engine takes the negative root; like format 1, the parser
+        # returns the non-negative root because q and -q are the same rotation.
+        w = np.sqrt(np.maximum(0.0, 1.0 - np.sum(xyz * xyz, axis=1)))
+        return np.column_stack((xyz, w)).astype(np.float32)
+
+    raise ValueError(f"unsupported channel format {channel_format}")
 
 
 def _parse_channel(
