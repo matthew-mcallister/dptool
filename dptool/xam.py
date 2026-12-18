@@ -78,6 +78,16 @@ _NODE_SIZE = 16
 _BLOCK_MAGIC = b"XZP1"
 _BLOCK_HEADER_SIZE = 16
 _NAME_ENCODING = "cp932"
+
+# Runtime decoder map from DP.exe (32-bit PE, image base 0x400000):
+# - CRdMotion type descriptor 0x8859d4; vtable 0x76e69c.
+# - Key decoder 0x6b9900: format switch at 0x6b9987, format 1 at 0x6b9a37,
+#   format 3 at 0x6b9b5c.  Format 3 uses mask 0x1FFFFF, bias 0xFFFFF, and
+#   the scale double 1048575.0 at 0x826938, then reconstructs w from sqrt.
+# - Block/sample fetch helpers 0x6b9520 and 0x6b92d0; track update 0x6b8080
+#   reads the clip header fields at offsets 0x08, 0x0a, 0x0c, and 0x4c.
+# - Sampling calls D3DXQuaternionSlerp then D3DXQuaternionNormalize at
+#   0x6b8619 / 0x6b862c (also 0x6b98c2 / 0x6b98d5).
 _QUATERNION_SCALE = 32767.0
 _PACKED_QUATERNION_MASK = 0x1FFFFF
 _PACKED_QUATERNION_BIAS = 0xFFFFF
