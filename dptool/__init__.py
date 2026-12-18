@@ -22,6 +22,22 @@ from .convert import (
 from .errors import ConversionError
 from .gltf import MaterialSpec, convert_xmd_to_gltf
 from .images import convert_dds_to_png, decode_dds, dds_to_png
+from .xam import (
+    XAMBlock,
+    XAMChannel,
+    XAMClip,
+    XAMFormatError,
+    XAMNode,
+    XAMTrack,
+    parse_xam,
+)
+from .xca import (
+    XCAAnimation,
+    XCAChannel,
+    XCAFormatError,
+    XCAKey,
+    parse_xca,
+)
 from .xmd import (
     MeshData,
     XMDBone,
@@ -53,6 +69,16 @@ __all__ = [
     "MaterialSpec",
     "MeshData",
     "ModelOutputFormat",
+    "XAMBlock",
+    "XAMChannel",
+    "XAMClip",
+    "XAMFormatError",
+    "XAMNode",
+    "XAMTrack",
+    "XCAAnimation",
+    "XCAChannel",
+    "XCAFormatError",
+    "XCAKey",
     "XMDBone",
     "XMDFormatError",
     "XMDModel",
@@ -71,6 +97,8 @@ __all__ = [
     "normalize_name",
     "open_archive",
     "open_archives",
+    "parse_xam",
+    "parse_xca",
     "parse_xmd",
     "parse_xpc",
     "resource_stem",
