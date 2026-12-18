@@ -542,6 +542,9 @@ def test_convert_xmd_to_blend_geometry_and_armature(tmp_path: Path) -> None:
 
     armature = bpy.data.objects["skeleton"]
     assert armature.type == "ARMATURE"
+    assert armature.show_in_front is True
+    assert armature.display_type == "WIRE"
+    assert armature.data.display_type == "OCTAHEDRAL"
     bones = armature.data.bones
     assert [bone.name for bone in bones] == ["M_ROOT", "M_CHILD"]
     assert bones["M_ROOT"].parent is None

@@ -351,6 +351,8 @@ class _BlenderFile:
         bpy = self.bpy
         armature = bpy.data.armatures.new("skeleton")
         armature_object = bpy.data.objects.new("skeleton", armature)
+        armature_object.display_type = "WIRE"
+        armature_object.show_in_front = True
         bpy.context.scene.collection.objects.link(armature_object)
 
         from mathutils import Vector
