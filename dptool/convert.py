@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field
 from enum import Enum
@@ -52,6 +53,10 @@ class ConversionSettings:
 
 _XMD_MAGICS = (b"XMD2", b"XMD3", b"XZP1")
 _XPC_MAGICS = (b"XPC1", b"XPC2")
+
+
+def _warn(message: str) -> None:
+    print(f"dptool: warning: {message}", file=sys.stderr)
 
 
 # -- XPC extraction -------------------------------------------------------
@@ -235,6 +240,41 @@ def _relative_uri(path: Path, base_dir: Path) -> str:
     return os.path.relpath(path, base_dir).replace(os.sep, "/")
 
 
+def _mirrored_xpcs(source: Path) -> list[Path]:
+    """Find texture packages mirroring a model under sibling archive roots."""
+    directory = source.parent
+    found: dict[Path, Path] = {}
+    for ancestor in (directory, *directory.parents):
+        if not ancestor.name.isdigit():
+            continue
+        try:
+            relative = directory.relative_to(ancestor)
+        except ValueError:
+            continue
+        try:
+            entries = list(ancestor.parent.iterdir())
+        except OSError:
+            continue
+        for sibling in entries:
+            if (
+                sibling == ancestor
+                or not sibling.name.isdigit()
+                or not sibling.is_dir()
+            ):
+                continue
+            mirror = sibling / relative
+            if not mirror.is_dir():
+                continue
+            try:
+                candidates = list(mirror.iterdir())
+            except OSError:
+                continue
+            for candidate in candidates:
+                if candidate.is_file() and candidate.suffix.lower() == ".xpc":
+                    found.setdefault(candidate.resolve(), candidate)
+    return list(found.values())
+
+
 class _Converter:
     def __init__(
         self,
@@ -255,8 +295,16 @@ class _Converter:
         self._used_names: dict[Path, set[str]] = {}
         self._source_out_dirs: dict[Path, Path] = {}
         self._dir_files: dict[Path, list[Path]] = {}
+        self.referenced_resources: list[tuple[Path, Path]] = []
+        self._seen_resources: set[tuple[Path, Path]] = set()
         for path in xpc_paths:
             self._index_xpc(path)
+
+    def _reference(self, source: Path, resource: Path) -> None:
+        key = (source, resource)
+        if key not in self._seen_resources:
+            self._seen_resources.add(key)
+            self.referenced_resources.append(key)
 
     def _record(self, path: Path) -> None:
         key = path.resolve()
@@ -491,6 +539,19 @@ class _Converter:
                         normal = state.by_slot.get((material_id, 1))
                         specular = state.by_slot.get((material_id, 2))
                         emissive = state.by_slot.get((material_id, 3))
+                        if material_id >= material_count:
+                            _warn(
+                                f"{source}: material {material_id} referenced "
+                                f"by model does not exist in {xpc_path}"
+                            )
+                        elif not any((base, normal, specular, emissive)):
+                            _warn(
+                                f"{source}: no texture resources found for "
+                                f"material {name!r} in {xpc_path}"
+                            )
+                        for resource in (base, normal, specular, emissive):
+                            if resource is not None:
+                                self._reference(source, resource)
                         specs.append(
                             MaterialSpec(
                                 name=name,
@@ -523,6 +584,14 @@ class _Converter:
                 state = self._ensure_xpc(xpc_path, xpc_out_dir, blocks=None)
                 for stem, path in state.by_stem.items():
                     textures[stem] = _relative_uri(path, target.parent)
+                    self._reference(source, path)
+        else:
+            names = [name for name in model.material_names if name]
+            if names:
+                _warn(
+                    f"{source}: no texture package found; referenced "
+                    f"resources do not exist for materials: {', '.join(names)}"
+                )
 
         target.parent.mkdir(parents=True, exist_ok=True)
         self._submit(
@@ -532,6 +601,7 @@ class _Converter:
             textures=textures or None,
             materials=material_specs,
             material_map=material_map,
+            check_resources=False,
         )
         self._record(target)
         return target
@@ -671,6 +741,15 @@ def convert_paths(
         for source, _relative_parent in expanded_files
         if source.suffix.lower() == ".xpc" or _detect_kind(source) == "xpc"
     ]
+    seen_xpcs = {path.resolve() for path in xpc_paths}
+    for source, _relative_parent in expanded_files:
+        if source.suffix.lower() != ".xmd" and _detect_kind(source) != "xmd":
+            continue
+        for xpc in _mirrored_xpcs(source):
+            if xpc in seen_xpcs:
+                continue
+            seen_xpcs.add(xpc)
+            xpc_paths.append(xpc)
     reported: set[Path] = set()
 
     def report(path: Path) -> None:
@@ -715,5 +794,11 @@ def convert_paths(
         except BaseException:
             pool.cancel()
             raise
+
+    for source, resource in converter.referenced_resources:
+        if not resource.is_file():
+            _warn(
+                f"{source}: referenced resource does not exist: {resource}"
+            )
 
     return converter.written

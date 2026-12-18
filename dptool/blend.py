@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import sys
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -230,9 +231,9 @@ class _BlenderFile:
         material = bpy.data.materials.new(spec.name)
         material.use_backface_culling = True
         if hasattr(material, "surface_render_method"):
-            material.surface_render_method = "BLENDED"
+            material.surface_render_method = "DITHERED"
         else:
-            material.blend_method = "BLEND"
+            material.blend_method = "HASHED"
 
         tree = material.node_tree
         nodes = tree.nodes
@@ -433,6 +434,29 @@ def _save_blend(bpy, target: Path) -> None:
         raise RuntimeError(f"failed to save blend file: {target}")
 
 
+def _warn_missing_resources(
+    specs: Sequence[MaterialSpec], base_dir: Path
+) -> None:
+    for spec in specs:
+        for kind, uri in (
+            ("base color", spec.base_color),
+            ("normal", spec.normal),
+            ("specular", spec.specular),
+            ("emissive", spec.emissive),
+        ):
+            if not uri:
+                continue
+            path = Path(uri)
+            if not path.is_absolute():
+                path = base_dir / path
+            if not path.is_file():
+                print(
+                    f"dptool: warning: material {spec.name!r}: {kind} "
+                    f"resource does not exist: {uri}",
+                    file=sys.stderr,
+                )
+
+
 def convert_xmd_to_blend(
     source: XMDModel | str | os.PathLike[str] | bytes,
     destination: str | os.PathLike[str],
@@ -440,6 +464,7 @@ def convert_xmd_to_blend(
     textures: Mapping[str, str] | None = None,
     materials: Sequence[MaterialSpec] | None = None,
     material_map: Mapping[int, int] | None = None,
+    check_resources: bool = True,
 ) -> Path:
     """Convert an XMD model to a ``.blend`` file.
 
@@ -463,6 +488,8 @@ def convert_xmd_to_blend(
 
     file = _BlenderFile(bpy, target)
     specs = _material_specs(model, textures, materials)
+    if check_resources:
+        _warn_missing_resources(specs, target.parent)
     blend_materials = [file.material(spec) for spec in specs]
 
     for lod in sorted({shape.lod for shape in model.shapes}):

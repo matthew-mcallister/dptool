@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -293,6 +294,7 @@ def convert_xmd_to_gltf(
     materials: Sequence[MaterialSpec] | None = None,
     material_map: Mapping[int, int] | None = None,
     generator: str = "dptool",
+    check_resources: bool = True,
 ) -> Path:
     """Convert an XMD model to a self-contained ``.gltf`` file.
 
@@ -314,6 +316,20 @@ def convert_xmd_to_gltf(
     material_list, images, texture_list = _build_materials(
         model, textures, materials
     )
+    if check_resources:
+        base_dir = Path(destination).parent
+        for image in images:
+            if not image.uri:
+                continue
+            path = Path(image.uri)
+            if not path.is_absolute():
+                path = base_dir / path
+            if not path.is_file():
+                print(
+                    f"dptool: warning: referenced resource does not exist: "
+                    f"{image.uri}",
+                    file=sys.stderr,
+                )
 
     meshes: list[Mesh] = []
     pending_nodes: list[tuple[str, int, bool, int]] = []

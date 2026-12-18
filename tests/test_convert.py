@@ -603,7 +603,9 @@ def test_xmd_blend_links_textures(tmp_path: Path) -> None:
     material = bpy.data.materials["MAT"]
     assert material.use_backface_culling
     if hasattr(material, "surface_render_method"):
-        assert material.surface_render_method == "BLENDED"
+        assert material.surface_render_method == "DITHERED"
+    else:
+        assert material.blend_method == "HASHED"
     nodes = {
         node.label: node
         for node in material.node_tree.nodes
@@ -635,10 +637,15 @@ def test_xmd_blend_links_textures(tmp_path: Path) -> None:
     assert bsdf.inputs["Emission Strength"].default_value == 1.0
 
 
-def test_xmd_blend_references_missing_texture(tmp_path: Path) -> None:
+def test_xmd_blend_references_missing_texture(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     model = parse_xmd(make_xmd())
     output = tmp_path / "model.blend"
     convert_xmd_to_blend(model, output, textures={"MAT": "mat.png"})
+    err = capsys.readouterr().err
+    assert "does not exist" in err
+    assert "mat.png" in err
 
     bpy = _open_blend(output)
     material = bpy.data.materials["MAT"]
@@ -1044,6 +1051,59 @@ def test_convert_paths_finds_shared_xpc_across_archive_roots(
     assert (gltf_path.parent / uri).resolve() == (
         out / "003" / "UPDATA" / "BG" / "MAT.png"
     ).resolve()
+
+
+def test_convert_paths_single_model_finds_shared_xpc_across_archive_roots(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("bpy")
+    dds = make_dds()
+    source = tmp_path / "tree"
+    xmd_dir = source / "002" / "UPDATA" / "CHARA"
+    xpc_dir = source / "003" / "UPDATA" / "CHARA"
+    xmd_dir.mkdir(parents=True)
+    xpc_dir.mkdir(parents=True)
+    (xmd_dir / "MODEL.XMD").write_bytes(make_xmd(material_names=["MAT"]))
+    (xpc_dir / "MODEL.XPC").write_bytes(
+        make_xpc_materials(
+            [[("MAT.DDS", dds, False), ("MAT_N.DDS", dds, True)]]
+        )
+    )
+
+    out = tmp_path / "out"
+    written = convert_paths(
+        [xmd_dir / "MODEL.XMD"],
+        out,
+        settings=ConversionSettings("blend"),
+    )
+    assert sorted(path.name for path in written) == [
+        "MAT.png",
+        "MAT_N.png",
+        "MODEL.blend",
+    ]
+    bpy = _open_blend(out / "MODEL.blend")
+    material = bpy.data.materials["MAT"]
+    nodes = {
+        node.label: node
+        for node in material.node_tree.nodes
+        if node.type == "TEX_IMAGE"
+    }
+    assert set(nodes) == {"Base Color", "Normal"}
+    assert nodes["Base Color"].image.filepath == "//MAT.png"
+    assert nodes["Normal"].image.filepath == "//MAT_N.png"
+
+
+def test_convert_paths_warns_when_texture_package_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    xmd = tmp_path / "MODEL.XMD"
+    xmd.write_bytes(make_xmd(material_name="MISSING"))
+    out = tmp_path / "out"
+    convert_paths([xmd], out)
+    err = capsys.readouterr().err
+    assert "no texture package found" in err
+    assert "MISSING" in err
+    assert "not exist" in err
 
 
 def test_convert_paths_finds_shared_xpc_in_same_directory(tmp_path: Path) -> None:
