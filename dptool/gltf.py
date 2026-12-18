@@ -30,7 +30,7 @@ from gltflib import (
     TextureInfo,
 )
 
-from .xmd import MeshData, XMDModel
+from .xmd import MeshData, XMDModel, XMD_UNIT_SCALE
 
 __all__ = [
     "MaterialSpec",
@@ -101,6 +101,14 @@ def _contiguous_bytes(array: np.ndarray, dtype: str) -> bytes:
     return np.ascontiguousarray(array, dtype=dtype).tobytes()
 
 
+def _scaled_matrix(values: Sequence[float]) -> list[float]:
+    matrix = [float(value) for value in values]
+    matrix[12] *= XMD_UNIT_SCALE
+    matrix[13] *= XMD_UNIT_SCALE
+    matrix[14] *= XMD_UNIT_SCALE
+    return matrix
+
+
 def _add_mesh_primitives(
     builder: _GLTFBuilder, mesh: MeshData, material_index: int | None
 ) -> Primitive | None:
@@ -110,7 +118,9 @@ def _add_mesh_primitives(
     count = mesh.vertex_count
     attributes = Attributes()
 
-    positions = np.ascontiguousarray(mesh.positions, dtype="<f4")
+    positions = np.ascontiguousarray(
+        mesh.positions * XMD_UNIT_SCALE, dtype="<f4"
+    )
     attributes.POSITION = builder.add_accessor(
         positions.tobytes(),
         count=count,
@@ -303,7 +313,8 @@ def convert_xmd_to_gltf(
     the generated materials.  ``materials`` and ``material_map`` allow the
     caller to supply an explicit material list and shape material-ID mapping.
     Each mesh and its node record its LoD index in ``extras.lod``, and mesh
-    nodes are grouped under one ``LODn`` node per level.
+    nodes are grouped under one ``LODn`` node per level.  Geometry and skeleton
+    transforms are scaled to metres.
     """
     if isinstance(source, XMDModel):
         model = source
@@ -370,7 +381,7 @@ def convert_xmd_to_gltf(
         nodes.append(
             Node(
                 name=bone.name or f"bone_{index}",
-                matrix=[float(v) for v in bone.local_matrix],
+                matrix=_scaled_matrix(bone.local_matrix),
             )
         )
         if bone.parent is None:
@@ -385,7 +396,8 @@ def convert_xmd_to_gltf(
     skin: Skin | None = None
     if model.bones:
         inverse_binds = np.asarray(
-            [bone.inverse_bind_matrix for bone in model.bones], dtype="<f4"
+            [_scaled_matrix(bone.inverse_bind_matrix) for bone in model.bones],
+            dtype="<f4",
         ).tobytes()
         inverse_accessor = builder.add_accessor(
             inverse_binds,

@@ -416,7 +416,7 @@ def test_convert_xmd_to_gltf(tmp_path: Path) -> None:
     # bone nodes come first; shape node references the skin
     assert [node["name"] for node in data["nodes"][:2]] == ["M_ROOT", "M_CHILD"]
     assert data["nodes"][0]["children"] == [1]
-    assert data["nodes"][1]["matrix"][12:15] == [0.0, 2.0, 0.0]
+    assert data["nodes"][1]["matrix"][12:15] == [0.0, 0.2, 0.0]
     shape_node = data["nodes"][2]
     assert shape_node["name"] == "TRI"
     assert shape_node["skin"] == 0
@@ -434,6 +434,7 @@ def test_convert_xmd_to_gltf(tmp_path: Path) -> None:
     start = position_view["byteOffset"]
     positions = struct.unpack_from("<12f", buffer, start)
     assert positions[:3] == (0.0, 0.0, 0.0)
+    assert positions[3:6] == pytest.approx((0.1, 0.0, 0.0))
 
 
 def test_xmd_gltf_records_and_groups_lods(tmp_path: Path) -> None:
@@ -516,12 +517,12 @@ def test_convert_xmd_to_blend_geometry_and_armature(tmp_path: Path) -> None:
         (0, 1, 2),
         (2, 1, 3),
     ]
-    # Y-up game coordinates become Z-up Blender coordinates.
+    # Y-up game decimetres become Z-up Blender metres.
     assert [tuple(round(v, 4) for v in vert.co) for vert in mesh.vertices] == [
         (0.0, 0.0, 0.0),
-        (1.0, 0.0, 0.0),
-        (0.0, 0.0, 1.0),
-        (1.0, 0.0, 1.0),
+        (0.1, 0.0, 0.0),
+        (0.0, 0.0, 0.1),
+        (0.1, 0.0, 0.1),
     ]
     uvs = [tuple(round(v, 4) for v in data.uv) for data in mesh.uv_layers[0].data]
     assert uvs == [
@@ -546,7 +547,7 @@ def test_convert_xmd_to_blend_geometry_and_armature(tmp_path: Path) -> None:
     assert tuple(round(v, 4) for v in bones["M_CHILD"].head_local) == (
         0.0,
         0.0,
-        2.0,
+        0.2,
     )
 
     groups = {group.index: group.name for group in obj.vertex_groups}
@@ -601,12 +602,12 @@ def test_xmd_blend_opens_framed_in_material_preview(tmp_path: Path) -> None:
     region = view.region_3d
     assert region.view_perspective == "PERSP"
     assert tuple(round(value, 4) for value in region.view_location) == (
-        0.5,
+        0.05,
         0.0,
-        0.5,
+        0.05,
     )
     aspect = min(area.width, area.height) / max(area.width, area.height)
-    expected_distance = 0.7071 / (36.0 / (2.0 * view.lens) * aspect) * 1.1
+    expected_distance = 0.07071 / (36.0 / (2.0 * view.lens) * aspect) * 1.1
     assert region.view_distance == pytest.approx(expected_distance, rel=1e-2)
 
 

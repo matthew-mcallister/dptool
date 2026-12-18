@@ -31,6 +31,9 @@ __all__ = [
     "unwrap_xmd",
 ]
 
+# XMD positions and bone transforms are stored in decimetres.
+XMD_UNIT_SCALE = 0.1
+
 _HEADER_SIZE = 172
 _XMD2_HEADER_SIZE = 144
 _XMD2_SHAPE_SIZE = 64

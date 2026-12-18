@@ -17,7 +17,7 @@ from typing import Mapping, Sequence
 import numpy as np
 
 from .gltf import MaterialSpec
-from .xmd import MeshData, XMDModel
+from .xmd import MeshData, XMDModel, XMD_UNIT_SCALE
 
 __all__ = [
     "convert_xmd_to_blend",
@@ -61,7 +61,9 @@ def _load_bpy():
 
 def _bone_matrix(values: Sequence[float]) -> np.ndarray:
     """Return a stored row-vector matrix in Blender's column-vector form."""
-    return np.asarray(values, dtype=np.float64).reshape(4, 4).T
+    matrix = np.asarray(values, dtype=np.float64).reshape(4, 4).T
+    matrix[:3, 3] *= XMD_UNIT_SCALE
+    return matrix
 
 
 def _unique_names(names: Sequence[str], fallback: str) -> list[str]:
@@ -348,7 +350,9 @@ class _BlenderFile:
 def _build_mesh(bpy, name: str, mesh_data: MeshData, material):
     mesh = bpy.data.meshes.new(name)
     positions = np.ascontiguousarray(mesh_data.positions, dtype=np.float64)
-    positions = np.ascontiguousarray(positions @ _Y_UP_TO_Z_UP.T, dtype=np.float32)
+    positions = np.ascontiguousarray(
+        (positions @ _Y_UP_TO_Z_UP.T) * XMD_UNIT_SCALE, dtype=np.float32
+    )
     triangles = np.ascontiguousarray(mesh_data.indices, dtype=np.int32).reshape(
         -1, 3
     )
@@ -501,9 +505,9 @@ def convert_xmd_to_blend(
     ``material_map`` allow the caller to supply an explicit material list and
     shape material-ID mapping.  Meshes are grouped into ``LODn`` collections
     and skinned meshes use an armature modifier bound to the model skeleton.
-    The saved file opens framed on LOD 0 in material preview, with the
-    skeleton and higher LODs hidden.  Image paths are stored relative to the
-    saved blend file.
+    Geometry and bones are scaled to metres.  The saved file opens framed on
+    LOD 0 in material preview, with the skeleton and higher LODs hidden.  Image
+    paths are stored relative to the saved blend file.
     """
     if isinstance(source, XMDModel):
         model = source
@@ -536,7 +540,9 @@ def convert_xmd_to_blend(
         if mesh_data.triangle_count == 0 or mesh_data.vertex_count == 0:
             continue
         positions = (
-            np.asarray(mesh_data.positions, dtype=np.float64) @ _Y_UP_TO_Z_UP.T
+            np.asarray(mesh_data.positions, dtype=np.float64)
+            @ _Y_UP_TO_Z_UP.T
+            * XMD_UNIT_SCALE
         )
         low = positions.min(axis=0)
         high = positions.max(axis=0)
