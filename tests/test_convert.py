@@ -583,6 +583,33 @@ def test_xmd_blend_groups_lods_into_collections(tmp_path: Path) -> None:
     }
 
 
+def test_xmd_blend_opens_framed_in_material_preview(tmp_path: Path) -> None:
+    model = parse_xmd(make_xmd(lods=[0, 1]))
+    output = tmp_path / "model.blend"
+    convert_xmd_to_blend(model, output)
+
+    bpy = _open_blend(output)
+    assert bpy.data.collections["LOD0"].hide_viewport is False
+    assert bpy.data.collections["LOD1"].hide_viewport is True
+    assert bpy.data.objects["skeleton"].hide_get() is True
+
+    area = next(
+        area for area in bpy.context.screen.areas if area.type == "VIEW_3D"
+    )
+    view = area.spaces.active
+    assert view.shading.type == "MATERIAL"
+    region = view.region_3d
+    assert region.view_perspective == "PERSP"
+    assert tuple(round(value, 4) for value in region.view_location) == (
+        0.5,
+        0.0,
+        0.5,
+    )
+    aspect = min(area.width, area.height) / max(area.width, area.height)
+    expected_distance = 0.7071 / (36.0 / (2.0 * view.lens) * aspect) * 1.1
+    assert region.view_distance == pytest.approx(expected_distance, rel=1e-2)
+
+
 def test_xmd_blend_links_textures(tmp_path: Path) -> None:
     for name in ("mat", "mat_n", "mat_s", "mat_e"):
         _write_png(tmp_path / f"{name}.png")

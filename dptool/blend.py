@@ -423,6 +423,34 @@ def _assign_weights(obj, bone_names: Sequence[str], mesh_data: MeshData) -> None
             group.add((vertex_index,), weight, "REPLACE")
 
 
+def _frame_viewports(bpy, center: Sequence[float], radius: float) -> None:
+    """Open the blend with 3D viewports framed on the model."""
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            if area.type != "VIEW_3D":
+                continue
+            space = area.spaces.active
+            if space.type != "VIEW_3D":
+                continue
+            shading = space.shading
+            shading.type = "MATERIAL"
+            shading.use_scene_lights = False
+            shading.use_scene_world = False
+            region = space.region_3d
+            if region is None:
+                continue
+            width = max(area.width, 1)
+            height = max(area.height, 1)
+            aspect = min(width, height) / max(width, height)
+            # Assume Blender's default 36 mm sensor width.
+            tan_half_fov = (36.0 / (2.0 * max(space.lens, 1e-3))) * aspect
+            distance = radius / max(tan_half_fov, 1e-6) * 1.1
+            region.view_perspective = "PERSP"
+            region.view_location = center
+            region.view_distance = distance
+            space.clip_end = max(space.clip_end, distance + radius * 2.0)
+
+
 def _save_blend(bpy, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     bpy.context.preferences.filepaths.save_version = 0
@@ -473,7 +501,9 @@ def convert_xmd_to_blend(
     ``material_map`` allow the caller to supply an explicit material list and
     shape material-ID mapping.  Meshes are grouped into ``LODn`` collections
     and skinned meshes use an armature modifier bound to the model skeleton.
-    Image paths are stored relative to the saved blend file.
+    The saved file opens framed on LOD 0 in material preview, with the
+    skeleton and higher LODs hidden.  Image paths are stored relative to the
+    saved blend file.
     """
     if isinstance(source, XMDModel):
         model = source
@@ -498,11 +528,29 @@ def convert_xmd_to_blend(
     bone_names = _unique_names([bone.name for bone in model.bones], "bone")
     armature_object = file.armature(model, bone_names)
 
+    lod0_low = lod0_high = None
+    any_low = any_high = None
     created = 0
     for shape in model.shapes:
         mesh_data = model.mesh_data(shape)
         if mesh_data.triangle_count == 0 or mesh_data.vertex_count == 0:
             continue
+        positions = (
+            np.asarray(mesh_data.positions, dtype=np.float64) @ _Y_UP_TO_Z_UP.T
+        )
+        low = positions.min(axis=0)
+        high = positions.max(axis=0)
+        if any_low is None:
+            any_low, any_high = low, high
+        else:
+            any_low = np.minimum(any_low, low)
+            any_high = np.maximum(any_high, high)
+        if shape.lod == 0:
+            if lod0_low is None:
+                lod0_low, lod0_high = low, high
+            else:
+                lod0_low = np.minimum(lod0_low, low)
+                lod0_high = np.maximum(lod0_high, high)
         if material_map is not None:
             material_index = (
                 material_map.get(shape.material_index)
@@ -528,6 +576,21 @@ def convert_xmd_to_blend(
             bone_names=bone_names,
         )
         created += 1
+
+    for lod, collection in file.lod_collections.items():
+        collection.hide_viewport = lod != 0
+    if armature_object is not None:
+        armature_object.hide_set(True)
+
+    if lod0_low is not None:
+        low, high = lod0_low, lod0_high
+    elif any_low is not None:
+        low, high = any_low, any_high
+    else:
+        low = high = np.zeros(3)
+    center = (low + high) / 2.0
+    radius = max(float(np.linalg.norm(high - low)) / 2.0, 0.01)
+    _frame_viewports(bpy, center, radius)
 
     _save_blend(bpy, target)
     return target
