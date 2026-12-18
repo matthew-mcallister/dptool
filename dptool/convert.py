@@ -1,7 +1,9 @@
 """Discover and schedule conversion of Deadly Premonition assets.
 
-Models (``XMD``/``XZP1``) are exported as ``.gltf`` or ``.blend`` files, and
-texture packages (``XPC1``/``XPC2``) or loose DDS files become PNG images.
+Models (``XMD``/``XZP1``) are exported as ``.gltf`` or ``.blend`` files,
+texture packages (``XPC1``/``XPC2``) or loose DDS files become PNG images,
+animation clips (``XAM2``) become ``.blend`` files, and scene files (``XPF``)
+become ``.blend`` files linking the converted models and animations.
 """
 
 from __future__ import annotations
@@ -16,9 +18,16 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .blend import convert_xmd_to_blend
+from .blend_anim import convert_xam_to_blend
+from .blend_scene import SceneBlendEntity, convert_scene_to_blend
 from .errors import ConversionError
 from .gltf import MaterialSpec, convert_xmd_to_gltf
 from .images import DDS_MAGIC, convert_dds_to_png, dds_to_png
+from .scene import (
+    AssociationFormatError,
+    parse_scene_xpf,
+)
+from .xam import XAMClip, XAMFormatError
 from .xmd import XMDModel
 from .xpc import XPCArchive, XPCFormatError, XPCResource
 
@@ -53,6 +62,7 @@ class ConversionSettings:
 
 _XMD_MAGICS = (b"XMD2", b"XMD3", b"XZP1")
 _XPC_MAGICS = (b"XPC1", b"XPC2")
+_XAM_MAGICS = (b"XAM2",)
 
 
 def _warn(message: str) -> None:
@@ -204,8 +214,12 @@ def _detect_kind(path: Path, data: bytes | None = None) -> str | None:
         return "xmd"
     if magic in _XPC_MAGICS:
         return "xpc"
+    if magic in _XAM_MAGICS and path.suffix.lower() == ".xam":
+        return "xam"
     if magic == DDS_MAGIC:
         return "dds"
+    if path.suffix.lower() == ".xpf":
+        return "xpf"
     return None
 
 
@@ -275,6 +289,29 @@ def _mirrored_xpcs(source: Path) -> list[Path]:
     return list(found.values())
 
 
+def _reference_tail(stored: str) -> list[str]:
+    """Return the lower-case path components below the asset root."""
+    parts = [
+        part for part in stored.replace("\\", "/").split("/") if part and part != "."
+    ]
+    if parts and re.fullmatch(r"[A-Za-z]:", parts[0]):
+        parts = parts[1:]
+    lowered = [part.lower() for part in parts]
+    if "updata" in lowered:
+        return lowered[lowered.index("updata") + 1 :]
+    return lowered
+
+
+def _path_suffix_score(candidate: Path, tail: Sequence[str]) -> int:
+    parts = [part.lower() for part in candidate.parts]
+    score = 0
+    for expected, actual in zip(reversed(tail), reversed(parts)):
+        if expected != actual:
+            break
+        score += 1
+    return score
+
+
 class _Converter:
     def __init__(
         self,
@@ -295,6 +332,8 @@ class _Converter:
         self._used_names: dict[Path, set[str]] = {}
         self._source_out_dirs: dict[Path, Path] = {}
         self._dir_files: dict[Path, list[Path]] = {}
+        self._skeleton_cache: dict[Path, dict[str, str | None]] = {}
+        self.models_by_dir: dict[Path, list[Path]] = {}
         self.referenced_resources: list[tuple[Path, Path]] = []
         self._seen_resources: set[tuple[Path, Path]] = set()
         for path in xpc_paths:
@@ -613,6 +652,85 @@ class _Converter:
         self._record(target)
         return target
 
+    def _same_directory_model(self, source: Path) -> Path | None:
+        """Find a compatible model next to an animation clip, if any."""
+        candidates = self.models_by_dir.get(source.parent.resolve(), [])
+        if not candidates:
+            return None
+        try:
+            clip = XAMClip.from_file(source)
+        except (OSError, XAMFormatError) as exc:
+            raise ConversionError(f"{source}: {exc}") from exc
+
+        def parents_of(model: XMDModel) -> dict[str, str | None]:
+            return {
+                bone.name: (
+                    None
+                    if bone.parent is None
+                    else model.bones[bone.parent].name
+                )
+                for bone in model.bones
+            }
+
+        def matches(parents: dict[str, str | None], strict: bool) -> bool:
+            for node in clip.nodes:
+                if node.name not in parents:
+                    return False
+                if strict:
+                    expected = (
+                        None
+                        if node.parent is None
+                        else clip.nodes[node.parent].name
+                    )
+                    if parents[node.name] != expected:
+                        return False
+            return True
+
+        fallback: Path | None = None
+        for candidate in sorted(candidates):
+            key = candidate.resolve()
+            parents = self._skeleton_cache.get(key)
+            if parents is None:
+                try:
+                    parents = parents_of(XMDModel.from_file(candidate))
+                except (OSError, ValueError):
+                    continue
+                self._skeleton_cache[key] = parents
+            if matches(parents, strict=True):
+                return candidate
+            if fallback is None and matches(parents, strict=False):
+                fallback = candidate
+        return fallback
+
+    def convert_xam(
+        self,
+        source: Path,
+        out_dir: Path,
+        destination: Path | None = None,
+        *,
+        model_source: Path | None = None,
+    ) -> Path:
+        target = destination or (out_dir / f"{source.stem}.blend")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self._submit(
+            convert_xam_to_blend, source, target, model=model_source
+        )
+        self._record(target)
+        return target
+
+    def convert_scene(
+        self,
+        source: Path,
+        out_dir: Path,
+        destination: Path | None,
+        entities: Sequence[SceneBlendEntity],
+    ) -> Path:
+        target = destination or (out_dir / f"{source.stem}.blend")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self._submit(convert_scene_to_blend, list(entities), target)
+        self._record(target)
+        return target
+
     def convert_file(self, source: Path, out_dir: Path, *, destination: Path | None = None) -> Path:
         kind = _detect_kind(source)
         if kind == "xmd":
@@ -622,6 +740,12 @@ class _Converter:
             return out_dir
         if kind == "dds":
             return self.convert_dds(source, out_dir, destination)
+        if kind == "xam":
+            return self.convert_xam(source, out_dir, destination)
+        if kind == "xpf":
+            raise ConversionError(
+                f"{source}: scene files are converted by the scene pipeline"
+            )
         raise ConversionError(f"{source}: unsupported file format")
 
 
@@ -688,10 +812,11 @@ def convert_paths(
 ) -> list[Path]:
     """Convert files or directories into ``output``.
 
-    Directories are processed recursively.  Models become ``.gltf`` files (or
-    the format chosen in ``settings``) and textures become PNG files; the
-    output tree mirrors the input tree.  ``on_file`` is called with each
-    output path as it is written.
+    Directories are processed recursively and the output tree mirrors the
+    input tree.  Models become ``.gltf`` (or the format chosen in
+    ``settings``) and textures become PNG files; animations and scenes become
+    ``.blend`` files.  Converting scenes requires the ``blend`` model format.
+    ``on_file`` is called with each output path as it is written.
     """
     settings = settings or ConversionSettings()
     if jobs is None:
@@ -718,7 +843,11 @@ def convert_paths(
             for child in sorted(item.rglob("*")):
                 if not child.is_file():
                     continue
-                if child.suffix.upper() not in {".XMD", ".XPC", ".DDS"} and _detect_kind(child) is None:
+                if (
+                    child.suffix.upper()
+                    not in {".XMD", ".XPC", ".DDS", ".XAM", ".XPF"}
+                    and _detect_kind(child) is None
+                ):
                     continue
                 expanded_files.append((child, child.relative_to(item).parent))
         else:
@@ -735,21 +864,181 @@ def convert_paths(
             single_file_output = output_path
         elif kind == "dds" and suffix == ".png":
             single_file_output = output_path
+        elif kind == "xam" and suffix == ".blend":
+            single_file_output = output_path
+        elif kind == "xpf" and suffix == ".blend":
+            single_file_output = output_path
+
+    if (
+        any(_detect_kind(source) == "xpf" for source, _ in expanded_files)
+        and settings.output_format_model is not ModelOutputFormat.BLEND
+    ):
+        raise ConversionError(
+            "converting scenes requires --output-format-model blend"
+        )
+
+    single_source = (
+        expanded_files[0][0]
+        if single_file_output is not None and len(expanded_files) == 1
+        else None
+    )
+    work_items: list[tuple[Path, Path, Path | None]] = []
+    for source, relative_parent in expanded_files:
+        if single_file_output is not None and source == single_source:
+            work_items.append(
+                (source, single_file_output.parent, single_file_output)
+            )
+        else:
+            work_items.append((source, output_path / relative_parent, None))
+
+    known_sources: dict[Path, Path] = {
+        source.resolve(): source for source, _out_dir, _dest in work_items
+    }
+    basename_index: dict[str, list[Path]] = {}
+    for resolved in known_sources:
+        basename_index.setdefault(resolved.name.lower(), []).append(resolved)
+
+    def find_source(stored: str, scene_source: Path) -> tuple[Path | None, bool]:
+        tail = _reference_tail(stored)
+        if not tail:
+            return None, False
+        filename = tail[-1]
+        scene_dir = scene_source.parent.resolve()
+        same_directory = sorted(
+            path
+            for path in known_sources
+            if path.parent == scene_dir and path.name.lower() == filename
+        )
+        if same_directory:
+            return same_directory[0], False
+        best: Path | None = None
+        best_score = 0
+        for candidate in sorted(basename_index.get(filename, [])):
+            score = _path_suffix_score(candidate, tail)
+            if score > best_score:
+                best_score = score
+                best = candidate
+        if best is not None:
+            return best, False
+        try:
+            for entry in sorted(scene_source.parent.iterdir()):
+                if entry.is_file() and entry.name.lower() == filename:
+                    return entry.resolve(), True
+        except OSError:
+            pass
+        return None, False
+
+    scene_entities: dict[Path, list[tuple[str, Path | None, Path | None]]] = {}
+    animation_models: dict[Path, list[Path]] = {}
+    extra_sources: dict[Path, tuple[Path, Path]] = {}
+
+    def register_extra(resolved: Path, out_dir: Path) -> None:
+        if resolved in known_sources:
+            return
+        known_sources[resolved] = resolved
+        basename_index.setdefault(resolved.name.lower(), []).append(resolved)
+        extra_sources[resolved] = (resolved, out_dir)
+
+    scene_items = [
+        item for item in work_items if _detect_kind(item[0]) == "xpf"
+    ]
+    for source, out_dir, _destination in scene_items:
+        try:
+            parsed_entities = parse_scene_xpf(source.read_bytes())
+        except (OSError, AssociationFormatError) as exc:
+            raise ConversionError(f"{source}: {exc}") from exc
+        entries: list[tuple[str, Path | None, Path | None]] = []
+        for entity in parsed_entities:
+            model_source: Path | None = None
+            animation_source: Path | None = None
+            if entity.model:
+                resolved, extra = find_source(entity.model, source)
+                if resolved is None:
+                    _warn(
+                        f"{source}: referenced model does not exist: "
+                        f"{entity.model}"
+                    )
+                else:
+                    if extra:
+                        register_extra(resolved, out_dir)
+                    model_source = resolved
+            if entity.animation:
+                resolved, extra = find_source(entity.animation, source)
+                if resolved is None:
+                    _warn(
+                        f"{source}: referenced animation does not exist: "
+                        f"{entity.animation}"
+                    )
+                else:
+                    if extra:
+                        register_extra(resolved, out_dir)
+                    animation_source = resolved
+            entries.append((entity.label, model_source, animation_source))
+            if model_source is not None and animation_source is not None:
+                animation_models.setdefault(animation_source, []).append(
+                    model_source
+                )
+        scene_entities[source.resolve()] = entries
+
+    for resolved, (source, out_dir) in extra_sources.items():
+        work_items.append((source, out_dir, None))
+
+    animation_model_source: dict[Path, Path] = {}
+    for animation_source, models in animation_models.items():
+        unique = sorted(set(models))
+        if len(unique) > 1:
+            _warn(
+                f"{animation_source}: animation is referenced by multiple "
+                f"models; using {unique[0].name}"
+            )
+        animation_model_source[animation_source] = unique[0]
+
+    item_meta = {
+        source.resolve(): (source, out_dir, destination)
+        for source, out_dir, destination in work_items
+    }
+
+    def target_for(source: Path | None, suffix: str) -> Path | None:
+        if source is None:
+            return None
+        meta = item_meta.get(source.resolve())
+        if meta is None:
+            return None
+        item_source, out_dir, destination = meta
+        if destination is not None and destination.suffix.lower() == suffix.lower():
+            return destination
+        return out_dir / f"{item_source.stem}{suffix}"
+
+    model_items: list[tuple[str, Path, Path, Path | None]] = []
+    animation_items: list[tuple[Path, Path, Path | None]] = []
+    scene_work_items: list[tuple[Path, Path, Path | None]] = []
+    models_by_dir: dict[Path, list[Path]] = {}
+    for source, out_dir, destination in work_items:
+        kind = _detect_kind(source) or ""
+        if kind == "xam":
+            animation_items.append((source, out_dir, destination))
+        elif kind == "xpf":
+            scene_work_items.append((source, out_dir, destination))
+        else:
+            model_items.append((kind, source, out_dir, destination))
+            if kind == "xmd":
+                models_by_dir.setdefault(source.parent.resolve(), []).append(
+                    source
+                )
 
     xpc_paths = [
-        source
-        for source, _relative_parent in expanded_files
-        if source.suffix.lower() == ".xpc" or _detect_kind(source) == "xpc"
+        source for kind, source, _out_dir, _dest in model_items if kind == "xpc"
     ]
     seen_xpcs = {path.resolve() for path in xpc_paths}
-    for source, _relative_parent in expanded_files:
-        if source.suffix.lower() != ".xmd" and _detect_kind(source) != "xmd":
+    for kind, source, _out_dir, _dest in model_items:
+        if kind != "xmd":
             continue
         for xpc in _mirrored_xpcs(source):
             if xpc in seen_xpcs:
                 continue
             seen_xpcs.add(xpc)
             xpc_paths.append(xpc)
+
     reported: set[Path] = set()
 
     def report(path: Path) -> None:
@@ -762,34 +1051,73 @@ def convert_paths(
         converter = _Converter(
             output_path, pool.submit, xpc_paths=xpc_paths, settings=settings
         )
+        converter.models_by_dir = models_by_dir
         try:
             if single_file_output is not None:
                 single_file_output.parent.mkdir(parents=True, exist_ok=True)
-                if expanded_files:
-                    converter.register_source_output(
-                        expanded_files[0][0], single_file_output.parent
-                    )
             else:
                 output_path.mkdir(parents=True, exist_ok=True)
-                for source, relative_parent in expanded_files:
-                    converter.register_source_output(
-                        source, output_path / relative_parent
-                    )
+            for source, out_dir, _destination in work_items:
+                converter.register_source_output(source, out_dir)
 
-            for source, relative_parent in expanded_files:
-                destination = (
-                    single_file_output
-                    if single_file_output is not None and len(expanded_files) == 1
-                    else None
-                )
-                if destination is not None:
-                    converter.convert_file(
-                        source, destination.parent, destination=destination
-                    )
+            for kind, source, out_dir, destination in model_items:
+                if kind == "xmd":
+                    converter.convert_xmd(source, out_dir, destination)
+                elif kind == "xpc":
+                    converter.convert_xpc(source, out_dir)
+                elif kind == "dds":
+                    converter.convert_dds(source, out_dir, destination)
                 else:
-                    out_dir = output_path / relative_parent
-                    converter.convert_file(source, out_dir, destination=None)
+                    converter.convert_file(
+                        source, out_dir, destination=destination
+                    )
+            pool.wait()
 
+            for source, out_dir, destination in animation_items:
+                model_source = animation_model_source.get(source.resolve())
+                if model_source is None:
+                    model_source = converter._same_directory_model(source)
+                converter.convert_xam(
+                    source, out_dir, destination, model_source=model_source
+                )
+            pool.wait()
+
+            for source, out_dir, destination in scene_work_items:
+                entities: list[SceneBlendEntity] = []
+                for label, model_source, animation_source in scene_entities.get(
+                    source.resolve(), []
+                ):
+                    model_blend = target_for(model_source, ".blend")
+                    animation_blend = target_for(animation_source, ".blend")
+                    if model_blend is not None and not model_blend.is_file():
+                        _warn(
+                            f"{source}: converted model does not exist: "
+                            f"{model_blend}"
+                        )
+                        model_blend = None
+                    if animation_blend is not None and not animation_blend.is_file():
+                        _warn(
+                            f"{source}: converted animation does not exist: "
+                            f"{animation_blend}"
+                        )
+                        animation_blend = None
+                    action_name = (
+                        animation_source.stem
+                        if animation_source is not None
+                        and animation_blend is not None
+                        else None
+                    )
+                    entities.append(
+                        SceneBlendEntity(
+                            label=label,
+                            model=model_blend,
+                            animation=animation_blend,
+                            action=action_name,
+                        )
+                    )
+                converter.convert_scene(
+                    source, out_dir, destination, entities
+                )
             pool.wait()
         except BaseException:
             pool.cancel()

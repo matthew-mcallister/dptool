@@ -27,5 +27,8 @@ dptool convert out_dir
 dptool convert file1 file2 [...] out_dir
 
 # Specify model file format
-dptool --output-format-model [gltf|blend] convert out_dir
+dptool convert --output-format-model [gltf|blend] out_dir
+
+# Convert scenes (requires blend models; links model and animation blends)
+dptool convert --output-format-model blend scene.XPF out.blend
 ```

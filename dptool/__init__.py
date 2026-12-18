@@ -25,6 +25,8 @@ from .scene import (
     skeleton_mismatches,
 )
 from .blend import convert_xmd_to_blend
+from .blend_anim import convert_xam_to_blend
+from .blend_scene import SceneBlendEntity, convert_scene_to_blend
 from .convert import (
     ConversionSettings,
     ModelOutputFormat,
@@ -84,6 +86,7 @@ __all__ = [
     "MeshData",
     "NpcListEntry",
     "ModelOutputFormat",
+    "SceneBlendEntity",
     "SceneEntity",
     "XAMBlock",
     "XAMChannel",
@@ -105,6 +108,8 @@ __all__ = [
     "compatible_models",
     "convert_dds_to_png",
     "convert_paths",
+    "convert_scene_to_blend",
+    "convert_xam_to_blend",
     "convert_xmd_to_blend",
     "convert_xmd_to_gltf",
     "convert_xpc_to_images",

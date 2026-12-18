@@ -18,6 +18,8 @@ from .archive import (
 )
 from .convert import ConversionSettings, ModelOutputFormat, convert_paths
 from .errors import ConversionError
+from .scene import AssociationFormatError
+from .xam import XAMFormatError
 from .xmd import XMDFormatError
 from .xpc import XPCFormatError
 
@@ -126,16 +128,18 @@ def _build_parsers() -> tuple[
 
     converting = subparsers.add_parser(
         "convert",
-        help="convert models and textures to standard formats",
+        help="convert models, textures, animations and scenes",
         description=(
-            "Convert Deadly Premonition models (XMD) to glTF or blend and "
-            "textures (XPC/DDS) to PNG.  Directories are searched recursively "
-            "and the output tree mirrors the input tree."
+            "Convert Deadly Premonition models (XMD) to glTF or blend, "
+            "textures (XPC/DDS) to PNG, animation clips (XAM) to blend and "
+            "scene files (XPF) to blend.  Directories are searched "
+            "recursively and the output tree mirrors the input tree."
         ),
         epilog=(
             "examples:\n"
             "  dptool convert model.XMD out/\n"
             "  dptool convert textures.XPC out/\n"
+            "  dptool convert --output-format-model blend scene.XPF out.blend\n"
             "  dptool convert game/updata/_flink/001/UPDATA/CHARA out/\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -146,12 +150,18 @@ def _build_parsers() -> tuple[
         "inputs",
         nargs="+",
         metavar="INPUT",
-        help="XMD, XPC or DDS file, or a directory to convert recursively",
+        help=(
+            "XMD, XPC, DDS, XAM or XPF file, or a directory to convert "
+            "recursively"
+        ),
     )
     converting.add_argument(
         "output",
         metavar="OUTPUT",
-        help="output directory (or .gltf/.png destination for a single file)",
+        help=(
+            "output directory (or .gltf/.png/.blend destination for a single "
+            "file)"
+        ),
     )
     converting.add_argument(
         "--output-format-model",
@@ -159,7 +169,8 @@ def _build_parsers() -> tuple[
         default=ModelOutputFormat.GLTF.value,
         metavar="FORMAT",
         help=(
-            "output format for models: gltf (default) or blend"
+            "output format for models: gltf (default) or blend; converting "
+            "scenes requires blend"
         ),
     )
     converting.add_argument(
@@ -326,6 +337,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     except (
         ArchiveFormatError,
+        AssociationFormatError,
+        XAMFormatError,
         XMDFormatError,
         XPCFormatError,
         ConversionError,
