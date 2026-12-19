@@ -30,7 +30,7 @@ __all__ = [
 ]
 
 #: Playback rate used for tick-based XAM timelines (one tick per frame).
-XAM_FPS = 30
+XAM_FPS = 60
 
 _CHANNEL_KINDS = ("scale", "rotation", "translation")
 _CHUNK_SAMPLES = 256
@@ -138,6 +138,17 @@ def _fix_quaternion_signs(quats: np.ndarray) -> np.ndarray:
     signs = np.cumprod(np.where(dots < 0.0, -1.0, 1.0))
     q[1:] *= signs[:, None]
     return q
+
+
+def _invertible(matrix: np.ndarray) -> bool:
+    basis = np.asarray(matrix, dtype=np.float64)[:3, :3]
+    if not np.isfinite(basis).all():
+        return False
+    determinant = float(np.linalg.det(basis))
+    magnitude = float(np.prod(np.linalg.norm(basis, axis=0)))
+    if not np.isfinite(determinant) or magnitude < 1e-18:
+        return False
+    return abs(determinant) > 1e-6 * magnitude
 
 
 def _decompose_bases(matrices: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -449,7 +460,8 @@ def _bake_action(
     parent_indices: Sequence[int | None],
     rest_local_cols: Sequence[np.ndarray],
     rest_globals: Sequence[np.ndarray],
-    rest_globals_inv: Sequence[np.ndarray],
+    rest_globals_inv: Sequence[np.ndarray | None],
+    rest_valid: Sequence[bool],
     armature_rest: Sequence[np.ndarray],
     node_to_bone: dict[int, int],
     frames: np.ndarray,
@@ -477,12 +489,15 @@ def _bake_action(
 
     active_bones: dict[int, int] = {}
     for node_index, bone_index in node_to_bone.items():
+        if not rest_valid[bone_index]:
+            continue
         node = channels[node_index]
         if any(node[kind] is not None for kind in _CHANNEL_KINDS):
             active_bones.setdefault(bone_index, node_index)
 
     armature_rest_inv = [
-        np.linalg.inv(matrix) for matrix in armature_rest
+        np.linalg.inv(matrix) if _invertible(matrix) else np.eye(4)
+        for matrix in armature_rest
     ]
 
     sample_count = len(frames)
@@ -528,14 +543,15 @@ def _bake_action(
                 else deformation_inverses[parent]
             )
             node_index = active_bones.get(bone_index)
-            if node_index is None:
+            rest_inverse = rest_globals_inv[bone_index]
+            if node_index is None or rest_inverse is None:
                 deformation_inverses[bone_index] = parent_inv
                 continue
 
             deformation = (
                 world
                 @ clip_globals[node_index]
-                @ rest_globals_inv[bone_index]
+                @ rest_inverse
                 @ world_inv
             )
             deformation_inv = (
@@ -605,6 +621,9 @@ def _preview_model(
             if node["scale"] is not None
             else np.ones(3)
         )
+        # A zero scale in the clip's first sample would make the preview rest
+        # matrix singular; keep the bone usable and let the action animate it.
+        scale = np.where(np.abs(scale) > 1e-9, scale, 1.0)
         translation = (
             np.asarray(node["translation"][0], dtype=np.float64)
             if node["translation"] is not None
@@ -739,7 +758,11 @@ def convert_xam_to_blend(
 
     parents = [bone.parent for bone in rest_model.bones]
     rest_globals = _global_rest(rest_locals, parents)
-    rest_globals_inv = [np.linalg.inv(matrix) for matrix in rest_globals]
+    rest_valid = [_invertible(matrix) for matrix in rest_globals]
+    rest_globals_inv: list[np.ndarray | None] = [
+        np.linalg.inv(matrix) if valid else None
+        for matrix, valid in zip(rest_globals, rest_valid)
+    ]
 
     armature_rest: list[np.ndarray] = []
     if armature_object is not None:
@@ -752,6 +775,10 @@ def convert_xam_to_blend(
             )
     else:
         armature_rest = [np.eye(4) for _ in bone_names]
+    for index, matrix in enumerate(armature_rest):
+        if not _invertible(matrix):
+            rest_valid[index] = False
+            rest_globals_inv[index] = None
 
     # Map clip nodes to rest-skeleton bones by name.
     name_to_bone: dict[str, int] = {}
@@ -787,6 +814,7 @@ def convert_xam_to_blend(
         rest_locals,
         rest_globals,
         rest_globals_inv,
+        rest_valid,
         armature_rest,
         node_to_bone,
         frames,

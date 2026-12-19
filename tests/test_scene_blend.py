@@ -13,6 +13,8 @@ from dptool import (
     ConversionError,
     ConversionSettings,
     SceneBlendEntity,
+    XMDBone,
+    XMDModel,
     convert_paths,
     convert_scene_to_blend,
     convert_xam_to_blend,
@@ -317,6 +319,89 @@ def test_convert_xam_to_blend_uses_ticks_per_sample(tmp_path: Path) -> None:
         assert head[2] == pytest.approx(height, abs=1e-4)
 
 
+def test_convert_xam_to_blend_handles_zero_first_sample_scale(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("bpy")
+    root = _track(
+        _vec3_channel([(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)]),
+        _quat3_channel([(0, 0, 0), (0, 0, 0)]),
+        _vec3_channel([(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]),
+    )
+    clip_path = tmp_path / "SCALE.XAM"
+    clip_path.write_bytes(
+        _make_xam([("M_ROOT", None)], [root], timeline_ticks=2, ticks_per_sample=1)
+    )
+    output = tmp_path / "SCALE.blend"
+
+    convert_xam_to_blend(clip_path, output)
+
+    bpy = _open_blend(output)
+    assert bpy.data.actions["SCALE"].frame_range[:] == (0.0, 1.0)
+
+
+def test_convert_xam_to_blend_skips_singular_model_bone(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("bpy")
+    identity = (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    )
+    singular = (
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    )
+    model = XMDModel(
+        size=0,
+        total_index_count=0,
+        total_element_count=0,
+        element_stride=20,
+        normal_skin_stride=12,
+        vertex_layout="half20",
+        material_names=[],
+        bones=[
+            XMDBone("M_ROOT", None, identity, identity),
+            XMDBone("M_BAD", 0, singular, identity),
+        ],
+        shapes=[],
+        bone_palettes=[],
+    )
+    root = _track(
+        _no_scale_channel(),
+        _quat3_channel([(0, 0, 0), (0, 0, 0)]),
+        _vec3_channel([(0.0, 0.0, 0.0), (0.0, 2.0, 0.0)]),
+    )
+    bad = _track(
+        _no_scale_channel(),
+        _quat3_channel([(0, 0, 0), (0, 0, 0)]),
+        _vec3_channel([(0.0, 1.0, 0.0), (0.0, 3.0, 0.0)]),
+    )
+    clip_path = tmp_path / "SINGULAR.XAM"
+    clip_path.write_bytes(
+        _make_xam(
+            [("M_ROOT", None), ("M_BAD", 0)],
+            [root + bad],
+            timeline_ticks=2,
+            ticks_per_sample=1,
+        )
+    )
+    output = tmp_path / "SINGULAR.blend"
+
+    convert_xam_to_blend(clip_path, output, model=model)
+
+    bpy = _open_blend(output)
+    action = bpy.data.actions["SINGULAR"]
+    channelbag = action.layers[0].strips[0].channelbag(action.slots[0])
+    paths = {curve.data_path for curve in channelbag.fcurves}
+    assert 'pose.bones["M_ROOT"].location' in paths
+    assert 'pose.bones["M_BAD"].location' not in paths
+
+
 def test_convert_xam_to_blend_without_model_uses_clip_skeleton(
     tmp_path: Path,
 ) -> None:
@@ -404,7 +489,7 @@ def test_convert_scene_to_blend_links_models_and_actions(tmp_path: Path) -> None
     assert last[2] == pytest.approx(0.7, abs=1e-4)
     assert bpy.context.scene.frame_start == 0
     assert bpy.context.scene.frame_end == 3
-    assert bpy.context.scene.render.fps == 30
+    assert bpy.context.scene.render.fps == 60
 
 
 def test_convert_scene_to_blend_shares_actions_between_entities(
