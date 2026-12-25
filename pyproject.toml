@@ -14,6 +14,11 @@ dependencies = [
     "Pillow>=9.5.0,<14",
     "gltflib>=1.0",
     "lastpng>=0.6.0",
+    # Blender as a Python module, used to write .blend output.  PyPI only
+    # carries wheels for the CPython version each Blender release is built
+    # against (3.11 for Blender 4.2-5.0, 3.13 for 5.1 and later), so pip picks
+    # the matching bpy for whatever interpreter is being installed into.
+    "bpy>=4.2",
 ]
 
 [project.scripts]
